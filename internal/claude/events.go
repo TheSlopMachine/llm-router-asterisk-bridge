@@ -37,6 +37,19 @@ type Event struct {
 
 	// rate_limit_event
 	RateLimitInfo *RateLimitInfo `json:"rate_limit_info"`
+
+	// control_response, decoded as ControlResponse. It stays raw so that
+	// another event with a "response" field of a different shape still
+	// decodes.
+	Response json.RawMessage `json:"response"`
+}
+
+// ControlResponse answers one control request.
+type ControlResponse struct {
+	Subtype   string          `json:"subtype"`
+	RequestID string          `json:"request_id"`
+	Error     string          `json:"error"`
+	Response  json.RawMessage `json:"response"`
 }
 
 // MCPServerStatus is the state of one MCP server at startup.

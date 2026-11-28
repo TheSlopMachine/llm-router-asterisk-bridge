@@ -48,6 +48,10 @@ type Options struct {
 	// ToolTimeout bounds one relay tool call, the time a client may take to
 	// return a tool result.
 	ToolTimeout time.Duration
+	// NonessentialTraffic keeps the traffic Claude Code calls nonessential.
+	// It carries the account's model configuration: without it the model
+	// list holds only the built-in defaults.
+	NonessentialTraffic bool
 }
 
 // Arguments returns the command line. Built-in tools, slash commands, other
@@ -66,7 +70,9 @@ func (o Options) Arguments() []string {
 		"--disable-slash-commands",
 		"--permission-prompts", "none",
 		"--exclude-dynamic-system-prompt-sections",
-		"--model", o.Model,
+	}
+	if o.Model != "" {
+		arguments = append(arguments, "--model", o.Model)
 	}
 	if o.MCPConfig != "" {
 		arguments = append(arguments, "--mcp-config", o.MCPConfig, "--allowedTools", "mcp__"+RelayServer)
@@ -106,6 +112,7 @@ func (o Options) Environment(base []string) []string {
 			strings.HasPrefix(name, "CLAUDE_CODE_USE_"),
 			name == "CLAUDE_CODE_OAUTH_TOKEN",
 			name == "CLAUDE_CONFIG_DIR",
+			name == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
 			name == "MCP_TOOL_TIMEOUT":
 			continue
 		}
@@ -114,10 +121,12 @@ func (o Options) Environment(base []string) []string {
 	environment = append(environment,
 		"CLAUDE_CONFIG_DIR="+o.ConfigDir,
 		"DISABLE_AUTOUPDATER=1",
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"NO_PROXY="+noProxy,
 		"no_proxy="+noProxy,
 	)
+	if !o.NonessentialTraffic {
+		environment = append(environment, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+	}
 	if o.ToolTimeout > 0 {
 		environment = append(environment, fmt.Sprintf("MCP_TOOL_TIMEOUT=%d", o.ToolTimeout.Milliseconds()))
 	}
@@ -193,11 +202,21 @@ func (p *Process) Done() <-chan struct{} { return p.done }
 
 // Send writes one user turn.
 func (p *Process) Send(content []map[string]any) error {
-	line, err := json.Marshal(map[string]any{
+	return p.write(map[string]any{
 		"type":               "user",
 		"message":            map[string]any{"role": "user", "content": content},
 		"parent_tool_use_id": nil,
 	})
+}
+
+// Control writes one control request. Its answer arrives as a
+// control_response event with the same request id.
+func (p *Process) Control(requestID string, request map[string]any) error {
+	return p.write(map[string]any{"type": "control_request", "request_id": requestID, "request": request})
+}
+
+func (p *Process) write(value any) error {
+	line, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}

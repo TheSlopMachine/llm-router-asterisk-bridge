@@ -45,3 +45,13 @@ func TestEnvironmentDropsOtherCredentials(t *testing.T) {
 		t.Fatalf("environment: %v", environment)
 	}
 }
+
+func TestEnvironmentLimitsNonessentialTraffic(t *testing.T) {
+	const flag = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"
+	if !slices.Contains(Options{}.Environment(nil), flag) {
+		t.Fatal("conversations must run without nonessential traffic")
+	}
+	if slices.Contains(Options{NonessentialTraffic: true}.Environment([]string{flag}), flag) {
+		t.Fatal("the model list needs nonessential traffic")
+	}
+}

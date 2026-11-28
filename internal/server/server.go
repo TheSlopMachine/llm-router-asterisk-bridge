@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/account"
@@ -25,6 +26,9 @@ import (
 // maxRequestBody bounds one chat request, images included.
 const maxRequestBody = 64 << 20
 
+// modelListTTL is how long the model list of an account stays cached.
+const modelListTTL = time.Hour
+
 // Server serves the bridge API.
 type Server struct {
 	Token         string
@@ -33,6 +37,45 @@ type Server struct {
 	Conversations *conversation.Manager
 	Logins        *login.Manager
 	Logger        *slog.Logger
+
+	models modelCache
+}
+
+// modelCache keeps the model list of each account. A sign-in, a sign-out or
+// a removal drops the entry of that account.
+type modelCache struct {
+	mutex   sync.Mutex
+	entries map[string]cachedModels
+}
+
+type cachedModels struct {
+	models  []claude.Model
+	fetched time.Time
+}
+
+func (c *modelCache) get(slot string) ([]claude.Model, bool) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	entry, found := c.entries[slot]
+	if !found || time.Since(entry.fetched) > modelListTTL {
+		return nil, false
+	}
+	return entry.models, true
+}
+
+func (c *modelCache) put(slot string, models []claude.Model) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]cachedModels{}
+	}
+	c.entries[slot] = cachedModels{models: models, fetched: time.Now()}
+}
+
+func (c *modelCache) forget(slot string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	delete(c.entries, slot)
 }
 
 // Handler returns the routes. Every route needs the bearer token.
@@ -42,6 +85,7 @@ func (s *Server) Handler() http.Handler {
 	routes.HandleFunc("GET /accounts", s.listAccounts)
 	routes.HandleFunc("GET /accounts/{slot}", s.accountStatus)
 	routes.HandleFunc("DELETE /accounts/{slot}", s.removeAccount)
+	routes.HandleFunc("GET /accounts/{slot}/models", s.accountModels)
 	routes.HandleFunc("POST /accounts/{slot}/login", s.startLogin)
 	routes.HandleFunc("POST /accounts/{slot}/login/code", s.submitCode)
 	routes.HandleFunc("DELETE /accounts/{slot}/login", s.cancelLogin)
@@ -98,10 +142,43 @@ func (s *Server) accountStatus(writer http.ResponseWriter, request *http.Request
 	writeJSON(writer, http.StatusOK, response)
 }
 
+// accountModels lists the models Claude Code offers the account.
+func (s *Server) accountModels(writer http.ResponseWriter, request *http.Request) {
+	slot := request.PathValue("slot")
+	if !s.Accounts.Exists(slot) {
+		writeFailure(writer, failure.New(failure.NotFound, "account %s does not exist", slot))
+		return
+	}
+	if models, found := s.models.get(slot); found {
+		writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "models": models})
+		return
+	}
+	binary, err := s.Installer.Path()
+	if err != nil {
+		writeFailure(writer, err)
+		return
+	}
+	directory, err := s.Accounts.ConfigDir(slot)
+	if err != nil {
+		writeFailure(writer, failure.New(failure.InvalidRequest, "%v", err))
+		return
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), time.Minute)
+	defer cancel()
+	models, err := claude.ListModels(ctx, claude.Options{Binary: binary, ConfigDir: directory, WorkDir: directory})
+	if err != nil {
+		writeFailure(writer, failure.New(failure.Upstream, "list models: %v", err))
+		return
+	}
+	s.models.put(slot, models)
+	writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "models": models})
+}
+
 func (s *Server) removeAccount(writer http.ResponseWriter, request *http.Request) {
 	slot := request.PathValue("slot")
 	s.Logins.Cancel(slot)
 	s.Conversations.CloseAccount(slot)
+	s.models.forget(slot)
 	if err := s.Accounts.Remove(slot); err != nil {
 		writeFailure(writer, failure.New(failure.InvalidRequest, "%v", err))
 		return
@@ -134,6 +211,7 @@ func (s *Server) submitCode(writer http.ResponseWriter, request *http.Request) {
 	}
 	if status.State == login.Succeeded {
 		s.Conversations.CloseAccount(slot)
+		s.models.forget(slot)
 	}
 	writeJSON(writer, http.StatusOK, status)
 }
@@ -160,6 +238,7 @@ func (s *Server) logout(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	s.Conversations.CloseAccount(slot)
+	s.models.forget(slot)
 	ctx, cancel := context.WithTimeout(request.Context(), 30*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, binary, "auth", "logout")

@@ -37,6 +37,7 @@ Every route needs `Authorization: Bearer <ASTERISK_TOKEN>`.
 |---|---|
 | `GET /health` | Install state and live processes per account. |
 | `GET /accounts/{slot}` | Sign-in status of an account. |
+| `GET /accounts/{slot}/models` | Models Claude Code offers the account, with their effort levels. |
 | `POST /accounts/{slot}/login` | Start a sign-in. Returns the URL to open. |
 | `POST /accounts/{slot}/login/code` | Send the code from the sign-in page: `{"code": "..."}`. |
 | `DELETE /accounts/{slot}/login` | Cancel a sign-in. |
