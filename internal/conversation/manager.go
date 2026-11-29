@@ -1,18 +1,17 @@
-// Package conversation maps chat requests to Claude Code sessions.
+// Package conversation maps chat requests to harness sessions.
 //
-// A conversation is one Claude Code process with its relay MCP server. It
-// stays alive between requests. A request whose history ends where a live
+// A conversation is one harness session with its relay MCP server. It stays
+// alive between requests. A request whose history ends where a live
 // conversation stopped continues it on the hot path: the new user message
-// goes to the process input, or the tool results answer the waiting relay
-// calls. Without a live match, a finished reply recorded in the index is
-// resumed in a fork. Anything else starts a fresh session with the history
-// as text.
+// goes to the session, or the tool results answer the waiting relay calls.
+// Without a live match, a finished reply recorded in the index is resumed in
+// a fork when the harness can. Anything else starts a fresh session with the
+// history as text.
 package conversation
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,51 +24,42 @@ import (
 	"time"
 
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/account"
-	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/claude"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/failure"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/openai"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/relay"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/transcript"
 )
 
-// bridgeInstructions open the appended system prompt of every session.
+// bridgeInstructions open the system prompt of every session.
 const bridgeInstructions = `You are answering an application through its API. Your replies go to the application as they are.
-You have no tools of your own. Tools whose names start with mcp__router__ belong to the application: call them when its instructions or the task need them, then continue with their results.
+You have no tools of your own. The tools of the ` + relay.ServerName + ` MCP server belong to the application: call them when its instructions or the task need them, then continue with their results.
 A <reply_requirements> block in a user message applies to that reply only.`
-
-// Process is a running Claude Code. claude.Process implements it.
-type Process interface {
-	Send(content []map[string]any) error
-	Events() <-chan claude.Event
-	Done() <-chan struct{}
-	Close()
-	Kill()
-	Failure() string
-}
-
-// Starter launches a process.
-type Starter func(ctx context.Context, options claude.Options) (Process, error)
 
 // Config configures the manager.
 type Config struct {
-	// DataDir holds prompt files, the working directory and the index.
+	// DataDir holds the working directories and the index.
 	DataDir  string
 	Accounts account.Store
-	// Binary returns the Claude Code path, or a NotReady failure while it
-	// installs.
-	Binary func() (string, error)
+	Harness  harness.Harness
 	// RelayURL is the loopback base URL of the relay server.
 	RelayURL          string
 	MaxLivePerAccount int
 	IdleTimeout       time.Duration
 	ToolTimeout       time.Duration
 	SessionMaxAge     time.Duration
-	Start             Starter
 	Logger            *slog.Logger
 }
 
 // Emit receives the chunks of one reply.
 type Emit func(openai.Chunk) error
+
+// Outcome names the account that served a request and the accounts that
+// failed before it.
+type Outcome struct {
+	Account  string
+	Failures []*failure.Error
+}
 
 type state int
 
@@ -89,7 +79,7 @@ const (
 )
 
 type pendingCall struct {
-	modelName string
+	relayName string
 	arguments string
 }
 
@@ -98,8 +88,9 @@ type conversation struct {
 	account string
 	model   string
 	effort  string
-	process Process
-	session *relay.Session
+	scratch string
+	session harness.Session
+	relay   *relay.Session
 
 	// Guarded by Manager.mutex.
 	state    state
@@ -142,7 +133,6 @@ type plan struct {
 	last         int
 	tail         []openai.Message
 	tailKind     tailKind
-	effort       string
 	requirements string
 }
 
@@ -154,28 +144,50 @@ const (
 	mixedTail
 )
 
-// Complete serves one chat request and returns the account that served it.
-func (m *Manager) Complete(ctx context.Context, request *openai.ChatRequest, emit Emit) (string, error) {
-	current, err := newPlan(request)
+// Complete serves one chat request. An account that fails with a failure
+// of its own before the reply starts gives way to the next allowed account.
+func (m *Manager) Complete(ctx context.Context, request *openai.ChatRequest, emit Emit) (Outcome, error) {
+	current, err := newPlan(request, m.config.Harness)
 	if err != nil {
-		return "", err
+		return Outcome{}, err
 	}
-	selected, chosen, snapshot, err := m.acquire(current)
-	if err != nil {
-		return "", err
-	}
-	err = m.run(ctx, selected, chosen, snapshot, current, emit)
-	if err != nil {
-		var known *failure.Error
-		if errors.As(err, &known) && known.Account == "" {
-			known.Account = selected.account
+	outcome := Outcome{}
+	excluded := map[string]bool{}
+	for {
+		selected, chosen, snapshot, err := m.acquire(current, excluded)
+		if err != nil {
+			if len(outcome.Failures) > 0 {
+				return outcome, outcome.Failures[len(outcome.Failures)-1]
+			}
+			return outcome, err
+		}
+		outcome.Account = selected.account
+		emitted := false
+		err = m.run(ctx, selected, chosen, snapshot, current, func(chunk openai.Chunk) error {
+			emitted = true
+			return emit(chunk)
+		})
+		if err == nil {
+			return outcome, nil
 		}
 		m.drop(selected)
+		var known *failure.Error
+		if !errors.As(err, &known) {
+			return outcome, err
+		}
+		if known.Account == "" {
+			known.Account = selected.account
+		}
+		if emitted || !known.Code.AccountScoped() {
+			return outcome, known
+		}
+		m.config.Logger.Warn("account failed before the reply", "code", known.Code, "account", known.Account, "message", known.Message)
+		outcome.Failures = append(outcome.Failures, known)
+		excluded[selected.account] = true
 	}
-	return selected.account, err
 }
 
-func newPlan(request *openai.ChatRequest) (*plan, error) {
+func newPlan(request *openai.ChatRequest, current harness.Harness) (*plan, error) {
 	if request.Model == "" {
 		return nil, failure.New(failure.InvalidRequest, "model is required")
 	}
@@ -200,7 +212,7 @@ func newPlan(request *openai.ChatRequest) (*plan, error) {
 	if len(tail) == 0 {
 		return nil, failure.New(failure.InvalidRequest, "the conversation must end with a user or tool message")
 	}
-	requirements, err := replyRequirements(request)
+	requirements, err := replyRequirements(request, current)
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +224,6 @@ func newPlan(request *openai.ChatRequest) (*plan, error) {
 		last:         last,
 		tail:         tail,
 		tailKind:     classifyTail(tail),
-		effort:       normalizeEffort(request.ReasoningEffort),
 		requirements: requirements,
 	}, nil
 }
@@ -240,10 +251,17 @@ func classifyTail(tail []openai.Message) tailKind {
 }
 
 // acquire picks the conversation that serves the plan and marks it running.
-func (m *Manager) acquire(current *plan) (*conversation, mode, *Snapshot, error) {
+func (m *Manager) acquire(current *plan, excluded map[string]bool) (*conversation, mode, *Snapshot, error) {
+	var slots []string
 	allowed := map[string]bool{}
 	for _, slot := range current.request.Accounts {
-		allowed[slot] = true
+		if !excluded[slot] {
+			slots = append(slots, slot)
+			allowed[slot] = true
+		}
+	}
+	if len(slots) == 0 {
+		return nil, 0, nil, failure.New(failure.Busy, "no allowed account is left")
 	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -258,7 +276,7 @@ func (m *Manager) acquire(current *plan) (*conversation, mode, *Snapshot, error)
 				return candidate, answerTools, nil, nil
 			}
 			if candidate.state == idle && current.tailKind == userTail &&
-				candidate.model == current.request.Model && candidate.effort == current.effort {
+				candidate.model == current.request.Model && candidate.effort == current.request.ReasoningEffort {
 				candidate.state = running
 				return candidate, continueTurn, nil, nil
 			}
@@ -267,12 +285,12 @@ func (m *Manager) acquire(current *plan) (*conversation, mode, *Snapshot, error)
 	var snapshot *Snapshot
 	preferred := ""
 	if current.last >= 0 && current.tailKind == userTail {
-		if found, ok := m.index.Get(current.hashes[current.last]); ok {
+		if found, ok := m.index.Get(current.hashes[current.last]); ok && allowed[found.Account] {
 			snapshot = &found
 			preferred = found.Account
 		}
 	}
-	slot, err := m.pickAccount(current.request.Accounts, preferred)
+	slot, err := m.pickAccount(slots, preferred)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -280,7 +298,7 @@ func (m *Manager) acquire(current *plan) (*conversation, mode, *Snapshot, error)
 		id:      randomHex(16),
 		account: slot,
 		model:   current.request.Model,
-		effort:  current.effort,
+		effort:  current.request.ReasoningEffort,
 		state:   running,
 	}
 	m.live[created.id] = created
@@ -304,9 +322,9 @@ func covers(pending map[string]pendingCall, tail []openai.Message) bool {
 	return true
 }
 
-// pickAccount returns the first allowed account with room for one more
-// conversation. A full account makes room by closing its oldest idle
-// conversation. Called with the mutex held.
+// pickAccount returns the first account with room for one more
+// conversation, the preferred one first. A full account makes room by
+// closing its oldest idle conversation. Called with the mutex held.
 func (m *Manager) pickAccount(slots []string, preferred string) (string, error) {
 	ordered := slots
 	if preferred != "" {
@@ -314,10 +332,7 @@ func (m *Manager) pickAccount(slots []string, preferred string) (string, error) 
 	}
 	missing := ""
 	for _, slot := range ordered {
-		if slot == preferred && preferred != "" && !contains(slots, slot) {
-			continue
-		}
-		if !m.config.Accounts.Exists(slot) {
+		if !m.accountReady(slot) {
 			if missing == "" {
 				missing = slot
 			}
@@ -348,30 +363,34 @@ func (m *Manager) pickAccount(slots []string, preferred string) (string, error) 
 	return "", failure.New(failure.Busy, "every allowed account runs its maximum of conversations")
 }
 
-func contains(slots []string, slot string) bool {
-	for _, candidate := range slots {
-		if candidate == slot {
-			return true
-		}
+// accountReady reports whether a slot can serve. A harness without sign-in
+// creates its accounts on first use.
+func (m *Manager) accountReady(slot string) bool {
+	if m.config.Accounts.Exists(slot) {
+		return true
 	}
-	return false
+	if m.config.Harness.SignIn() {
+		return false
+	}
+	_, err := m.config.Accounts.Home(slot)
+	return err == nil
 }
 
 func (m *Manager) run(ctx context.Context, selected *conversation, chosen mode, snapshot *Snapshot, current *plan, emit Emit) error {
 	switch chosen {
 	case continueTurn:
-		if err := selected.session.SetTools(current.request.Tools); err != nil {
+		if err := selected.relay.SetTools(current.request.Tools); err != nil {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
-		blocks, err := transcript.TailBlocks(current.tail, current.requirements)
+		parts, err := transcript.TailParts(current.tail, current.requirements)
 		if err != nil {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
-		if err := selected.process.Send(blocks); err != nil {
-			return failure.New(failure.Upstream, "%v", err)
+		if err := selected.session.Send(parts); err != nil {
+			return asFailure(err)
 		}
 	case answerTools:
-		if err := selected.session.SetTools(current.request.Tools); err != nil {
+		if err := selected.relay.SetTools(current.request.Tools); err != nil {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
 		if err := m.deliverResults(selected, current); err != nil {
@@ -392,112 +411,88 @@ func (m *Manager) deliverResults(selected *conversation, current *plan) error {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
 		if index == len(current.tail)-1 && current.requirements != "" {
-			parts = append(parts, openai.ContentPart{Type: "text", Text: "<reply_requirements>\n" + current.requirements + "\n</reply_requirements>"})
+			parts = append(parts, transcript.RequirementsPart(current.requirements))
 		}
 		call := selected.pending[message.ToolCallID]
-		selected.session.Deliver(message.ToolCallID, call.modelName, call.arguments, relay.Result{Parts: parts})
+		selected.relay.Deliver(message.ToolCallID, call.relayName, call.arguments, relay.Result{Parts: parts})
 	}
 	selected.pending = nil
 	return nil
 }
 
-// start launches the process of a new conversation and sends its first
+// start launches the session of a new conversation and sends its first
 // turn.
 func (m *Manager) start(ctx context.Context, selected *conversation, snapshot *Snapshot, current *plan) error {
-	binary, err := m.config.Binary()
-	if err != nil {
-		return err
-	}
-	configDir, err := m.config.Accounts.ConfigDir(selected.account)
+	home, err := m.config.Accounts.Home(selected.account)
 	if err != nil {
 		return failure.New(failure.InvalidRequest, "%v", err)
 	}
 	workDir := filepath.Join(m.config.DataDir, "work")
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		return failure.New(failure.Upstream, "create working directory: %v", err)
-	}
-	promptFile, err := m.promptFile(current.system)
-	if err != nil {
-		return failure.New(failure.Upstream, "write system prompt: %v", err)
-	}
-	selected.session = m.relay.Open(selected.id, randomHex(32))
-	if err := selected.session.SetTools(current.request.Tools); err != nil {
-		return failure.New(failure.InvalidRequest, "%v", err)
-	}
-	options := claude.Options{
-		Binary:                 binary,
-		ConfigDir:              configDir,
-		WorkDir:                workDir,
-		Model:                  current.request.Model,
-		Effort:                 current.effort,
-		AppendSystemPromptFile: promptFile,
-		MCPConfig:              selected.session.Config(m.config.RelayURL),
-		ToolTimeout:            m.config.ToolTimeout,
-	}
-	// A snapshot resumes by session id in its own account and by
-	// transcript path from another one. A pruned transcript starts fresh.
-	if snapshot != nil {
-		if path, found := m.config.Accounts.SessionFile(snapshot.Account, snapshot.Session); found {
-			options.Resume = snapshot.Session
-			if snapshot.Account != selected.account {
-				options.Resume = path
-			}
-			options.ResumeAt = snapshot.Message
+	selected.scratch = filepath.Join(m.config.DataDir, "scratch", selected.id)
+	for _, directory := range []string{workDir, selected.scratch} {
+		if err := os.MkdirAll(directory, 0o700); err != nil {
+			return failure.New(failure.Upstream, "create working directory: %v", err)
 		}
 	}
-	var blocks []transcript.Block
-	if options.Resume == "" {
-		options.SessionID = newUUID()
+	selected.relay = m.relay.Open(selected.id, randomHex(32))
+	if err := selected.relay.SetTools(current.request.Tools); err != nil {
+		return failure.New(failure.InvalidRequest, "%v", err)
 	}
-	if options.Resume != "" || current.last < 0 {
-		blocks, err = transcript.TailBlocks(current.tail, current.requirements)
+	launch := harness.Launch{
+		Home:        home,
+		WorkDir:     workDir,
+		Scratch:     selected.scratch,
+		Model:       current.request.Model,
+		Effort:      current.request.ReasoningEffort,
+		System:      systemPrompt(current.system),
+		Relay:       selected.relay.Endpoint(m.config.RelayURL),
+		ToolTimeout: m.config.ToolTimeout,
+	}
+	if snapshot != nil {
+		position := harness.Position{Session: snapshot.Session, Message: snapshot.Message}
+		if reference, found := m.config.Harness.ResumeReference(m.config.Accounts.Path(snapshot.Account), home, position); found {
+			launch.Resume = reference
+			launch.ResumeAt = snapshot.Message
+		}
+	}
+	var parts []openai.ContentPart
+	if launch.Resume != "" || current.last < 0 {
+		parts, err = transcript.TailParts(current.tail, current.requirements)
 	} else {
-		blocks, err = transcript.Fresh(current.messages[:current.last+1], current.tail, current.requirements)
+		parts, err = transcript.FreshParts(current.messages[:current.last+1], current.tail, current.requirements)
 	}
 	if err != nil {
 		return failure.New(failure.InvalidRequest, "%v", err)
 	}
-	process, err := m.config.Start(ctx, options)
+	session, err := m.config.Harness.Start(ctx, launch)
 	if err != nil {
-		return failure.New(failure.Upstream, "%v", err)
+		return asFailure(err)
 	}
-	selected.process = process
-	if err := process.Send(blocks); err != nil {
-		return failure.New(failure.Upstream, "%v", err)
+	selected.session = session
+	if err := session.Send(parts); err != nil {
+		return asFailure(err)
 	}
 	return nil
 }
 
-// promptFile writes the appended system prompt once per distinct text.
-func (m *Manager) promptFile(system string) (string, error) {
-	text := bridgeInstructions
-	if system != "" {
-		text += "\n\nFollow these instructions from the application for this conversation:\n<application_instructions>\n" + system + "\n</application_instructions>"
+// systemPrompt joins the bridge instructions and the application's system
+// prompt.
+func systemPrompt(system string) string {
+	if system == "" {
+		return bridgeInstructions
 	}
-	sum := sha256.Sum256([]byte(text))
-	path := filepath.Join(m.config.DataDir, "prompts", hex.EncodeToString(sum[:])+".txt")
-	if _, err := os.Stat(path); err == nil {
-		return path, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return "", err
-	}
-	temporary := path + "." + randomHex(4)
-	if err := os.WriteFile(temporary, []byte(text), 0o600); err != nil {
-		return "", err
-	}
-	return path, os.Rename(temporary, path)
+	return bridgeInstructions + "\n\nFollow these instructions from the application for this conversation:\n<application_instructions>\n" + system + "\n</application_instructions>"
 }
 
 // finishTools records a reply that stopped for tool calls.
-func (m *Manager) finishTools(selected *conversation, current *plan, text string, calls []openai.ToolCall, modelNames map[string]string) error {
+func (m *Manager) finishTools(selected *conversation, current *plan, text string, calls []openai.ToolCall, relayNames map[string]string) error {
 	head, err := transcript.Next(current.hashes[len(current.hashes)-1], transcript.AssistantMessage(text, calls))
 	if err != nil {
 		return failure.New(failure.Upstream, "%v", err)
 	}
 	selected.pending = map[string]pendingCall{}
 	for _, call := range calls {
-		selected.pending[call.ID] = pendingCall{modelName: modelNames[call.ID], arguments: call.Function.Arguments}
+		selected.pending[call.ID] = pendingCall{relayName: relayNames[call.ID], arguments: call.Function.Arguments}
 	}
 	m.mutex.Lock()
 	selected.head = head
@@ -536,9 +531,17 @@ func (m *Manager) drop(selected *conversation) {
 func (m *Manager) dropLocked(selected *conversation) {
 	delete(m.live, selected.id)
 	m.relay.Close(selected.id)
-	if selected.process != nil {
-		go selected.process.Kill()
-	}
+	session, scratch := selected.session, selected.scratch
+	go func() {
+		if session != nil {
+			session.Kill()
+		}
+		if scratch != "" {
+			if err := os.RemoveAll(scratch); err != nil {
+				m.config.Logger.Warn("scratch directory not removed", "error", err)
+			}
+		}
+	}()
 }
 
 // Run closes idle conversations, abandoned tool waits and old sessions
@@ -578,10 +581,18 @@ func (m *Manager) prune() {
 	if err := m.index.Prune(); err != nil {
 		m.config.Logger.Warn("session index prune failed", "error", err)
 	}
-	removed, err := m.config.Accounts.PruneSessions(m.config.SessionMaxAge)
+	slots, err := m.config.Accounts.List()
 	if err != nil {
 		m.config.Logger.Warn("session prune failed", "error", err)
 		return
+	}
+	removed := 0
+	for _, slot := range slots {
+		count, err := m.config.Harness.PruneSessions(m.config.Accounts.Path(slot), m.config.SessionMaxAge)
+		if err != nil {
+			m.config.Logger.Warn("session prune failed", "account", slot, "error", err)
+		}
+		removed += count
 	}
 	if removed > 0 {
 		m.config.Logger.Info("old sessions removed", "count", removed)
@@ -618,20 +629,9 @@ func (m *Manager) CloseAccount(slot string) {
 	}
 }
 
-func normalizeEffort(effort string) string {
-	switch strings.ToLower(effort) {
-	case "none", "minimal", "low":
-		return "low"
-	case "medium", "high", "xhigh", "max":
-		return strings.ToLower(effort)
-	default:
-		return ""
-	}
-}
-
 // replyRequirements turns tool_choice and response_format into rules for
-// one reply. Claude Code has no switch that forces either.
-func replyRequirements(request *openai.ChatRequest) (string, error) {
+// one reply. No harness has a switch that forces either.
+func replyRequirements(request *openai.ChatRequest, current harness.Harness) (string, error) {
 	var lines []string
 	if len(request.ToolChoice) > 0 && string(request.ToolChoice) != "null" {
 		var choice string
@@ -659,7 +659,7 @@ func replyRequirements(request *openai.ChatRequest) (string, error) {
 			}
 			switch {
 			case name != "":
-				lines = append(lines, "Call the tool "+claude.ToolPrefix+relay.RelayName(name)+" in this reply.")
+				lines = append(lines, "Call the tool "+current.ToolName(relay.RelayName(name))+" in this reply.")
 			case named.Type == "none":
 				lines = append(lines, "Do not call any tool in this reply.")
 			case named.Type == "any" || named.Type == "required":
@@ -685,21 +685,19 @@ func replyRequirements(request *openai.ChatRequest) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
+// asFailure keeps a known failure and wraps any other error as upstream.
+func asFailure(err error) *failure.Error {
+	var known *failure.Error
+	if errors.As(err, &known) {
+		return known
+	}
+	return failure.New(failure.Upstream, "%v", err)
+}
+
 func randomHex(size int) string {
 	buffer := make([]byte, size)
 	if _, err := rand.Read(buffer); err != nil {
 		panic(err)
 	}
 	return hex.EncodeToString(buffer)
-}
-
-func newUUID() string {
-	buffer := make([]byte, 16)
-	if _, err := rand.Read(buffer); err != nil {
-		panic(err)
-	}
-	buffer[6] = buffer[6]&0x0f | 0x40
-	buffer[8] = buffer[8]&0x3f | 0x80
-	encoded := hex.EncodeToString(buffer)
-	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:]
 }

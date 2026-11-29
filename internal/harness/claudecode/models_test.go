@@ -1,4 +1,4 @@
-package claude
+package claudecode
 
 import (
 	"bufio"
@@ -77,10 +77,10 @@ func TestListModelsResolvesAliases(t *testing.T) {
 	if !slices.Equal(ids, want) {
 		t.Fatalf("ids = %v, want %v", ids, want)
 	}
-	if models[1].DisplayName != "Sonnet 5.5" {
+	if models[1].DisplayName != "Claude Sonnet 5.5" {
 		t.Fatalf("the default entry must not name a listed model: %+v", models[1])
 	}
-	if len(models[3].Efforts) != 0 || models[3].AdaptiveThinking {
+	if len(models[3].Efforts) != 0 {
 		t.Fatalf("haiku 4.5 takes no effort: %+v", models[3])
 	}
 	if slices.Contains(models[4].Efforts, "xhigh") {

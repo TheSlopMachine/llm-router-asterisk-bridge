@@ -1,4 +1,4 @@
-package install
+package claudecode
 
 import (
 	"context"

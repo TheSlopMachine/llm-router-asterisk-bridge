@@ -1,4 +1,4 @@
-package login
+package claudecode
 
 import "testing"
 

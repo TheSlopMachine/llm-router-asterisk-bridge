@@ -52,6 +52,12 @@ func (c Code) Status() int {
 	}
 }
 
+// AccountScoped reports whether the code concerns one account, so another
+// account may still answer.
+func (c Code) AccountScoped() bool {
+	return c == RateLimit || c == Billing || c == NotSignedIn
+}
+
 // Error is a failure with the account it concerns.
 type Error struct {
 	Code    Code   `json:"code"`

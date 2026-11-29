@@ -1,4 +1,4 @@
-package claude
+package claudecode
 
 import (
 	"slices"
@@ -18,7 +18,7 @@ func TestArgumentsDisableBuiltInTools(t *testing.T) {
 		}
 	}
 	allowed := slices.Index(arguments, "--allowedTools")
-	if allowed < 0 || arguments[allowed+1] != "mcp__"+RelayServer {
+	if allowed < 0 || arguments[allowed+1] != "mcp__router" {
 		t.Fatalf("only relay tools may be allowed: %v", arguments)
 	}
 }

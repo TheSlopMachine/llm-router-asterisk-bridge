@@ -17,7 +17,8 @@ type Snapshot struct {
 	Hash    string `json:"hash"`
 	Account string `json:"account"`
 	Session string `json:"session"`
-	// Message is the uuid of the last transcript entry of the reply.
+	// Session is the harness session or thread id.
+	// Message is the last message or turn of the reply.
 	Message string `json:"message"`
 	Created int64  `json:"created"`
 }

@@ -1,6 +1,6 @@
-// Package claude runs the Claude Code CLI in print mode with stream-json
-// input and output.
-package claude
+// Package claudecode adapts Claude Code, the official CLI by Anthropic. It
+// runs in print mode with stream-json input and output.
+package claudecode
 
 import "encoding/json"
 

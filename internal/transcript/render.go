@@ -1,7 +1,6 @@
 package transcript
 
 import (
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,83 +8,47 @@ import (
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/openai"
 )
 
-// ErrUnsupported marks input that Claude Code cannot take.
+// ErrUnsupported marks input that the harness cannot take.
 var ErrUnsupported = errors.New("unsupported input")
-
-// Block is one Anthropic content block.
-type Block = map[string]any
 
 const historyIntro = "This conversation started before this session. " +
 	"Its earlier messages are below. Treat them as the real history and continue from its end.\n\n"
 
-// Blocks converts the parts of a user message to content blocks.
-func Blocks(parts []openai.ContentPart) ([]Block, error) {
-	var blocks []Block
-	for _, part := range parts {
-		switch part.Type {
-		case "text":
-			if part.Text != "" {
-				blocks = append(blocks, Block{"type": "text", "text": part.Text})
-			}
-		case "image_url":
-			if part.ImageURL == nil {
-				return nil, fmt.Errorf("%w: image part without url", ErrUnsupported)
-			}
-			block, err := imageBlock(part.ImageURL.URL)
-			if err != nil {
-				return nil, err
-			}
-			blocks = append(blocks, block)
-		case "file":
-			if part.File == nil {
-				return nil, fmt.Errorf("%w: file part without data", ErrUnsupported)
-			}
-			block, err := documentBlock(*part.File)
-			if err != nil {
-				return nil, err
-			}
-			blocks = append(blocks, block)
-		default:
-			return nil, fmt.Errorf("%w: %s parts", ErrUnsupported, part.Type)
-		}
-	}
-	return blocks, nil
-}
-
-// TailBlocks converts the user and system messages that follow the last
-// reply into the content of one user turn. Requirements, when set, end the
-// turn as a separate block.
-func TailBlocks(messages []openai.Message, requirements string) ([]Block, error) {
-	var blocks []Block
+// TailParts turns the user and system messages that follow the last reply
+// into the content of one user turn. Requirements, when set, end the turn
+// as a separate text part.
+func TailParts(messages []openai.Message, requirements string) ([]openai.ContentPart, error) {
+	var parts []openai.ContentPart
 	for _, message := range messages {
 		switch message.Role {
 		case "user":
-			parts, err := message.Parts()
+			content, err := message.Parts()
 			if err != nil {
 				return nil, err
 			}
-			converted, err := Blocks(parts)
-			if err != nil {
-				return nil, err
+			for _, part := range content {
+				if part.Type == "text" && part.Text == "" {
+					continue
+				}
+				parts = append(parts, part)
 			}
-			blocks = append(blocks, converted...)
 		case "system", "developer":
 			text, err := message.Text()
 			if err != nil {
 				return nil, err
 			}
-			blocks = append(blocks, Block{"type": "text", "text": "<application_note>\n" + text + "\n</application_note>"})
+			parts = append(parts, textPart("<application_note>\n"+text+"\n</application_note>"))
 		default:
 			return nil, fmt.Errorf("%w: %s message after the last reply", ErrUnsupported, message.Role)
 		}
 	}
-	return withRequirements(blocks, requirements), nil
+	return withRequirements(parts, requirements), nil
 }
 
-// Fresh builds the first user turn of a new session for a conversation
+// FreshParts builds the first user turn of a new session for a conversation
 // whose earlier part has no session: the history becomes text, the tail
 // stays real content.
-func Fresh(history, tail []openai.Message, requirements string) ([]Block, error) {
+func FreshParts(history, tail []openai.Message, requirements string) ([]openai.ContentPart, error) {
 	if len(tail) > 0 && tail[0].Role == "tool" {
 		// Tool results answer calls inside the history, so they join it.
 		history = append(append([]openai.Message{}, history...), tail...)
@@ -95,16 +58,22 @@ func Fresh(history, tail []openai.Message, requirements string) ([]Block, error)
 	if err != nil {
 		return nil, err
 	}
-	blocks := []Block{{"type": "text", "text": historyIntro + text}}
+	parts := []openai.ContentPart{textPart(historyIntro + text)}
 	if len(tail) == 0 {
-		blocks = append(blocks, Block{"type": "text", "text": "Continue the conversation from the end of the history."})
-		return withRequirements(blocks, requirements), nil
+		parts = append(parts, textPart("Continue the conversation from the end of the history."))
+		return withRequirements(parts, requirements), nil
 	}
-	rest, err := TailBlocks(tail, requirements)
+	rest, err := TailParts(tail, requirements)
 	if err != nil {
 		return nil, err
 	}
-	return append(blocks, rest...), nil
+	return append(parts, rest...), nil
+}
+
+// RequirementsPart wraps reply requirements as the text part that ends a
+// turn or a tool result.
+func RequirementsPart(requirements string) openai.ContentPart {
+	return textPart("<reply_requirements>\n" + requirements + "\n</reply_requirements>")
 }
 
 // History renders messages as a text transcript. Images and files become
@@ -161,52 +130,15 @@ func describe(parts []openai.ContentPart) string {
 	return strings.Join(pieces, "\n")
 }
 
-func withRequirements(blocks []Block, requirements string) []Block {
+func withRequirements(parts []openai.ContentPart, requirements string) []openai.ContentPart {
 	if requirements == "" {
-		return blocks
+		return parts
 	}
-	return append(blocks, Block{"type": "text", "text": "<reply_requirements>\n" + requirements + "\n</reply_requirements>"})
+	return append(parts, RequirementsPart(requirements))
 }
 
-func imageBlock(url string) (Block, error) {
-	if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
-		return Block{"type": "image", "source": Block{"type": "url", "url": url}}, nil
-	}
-	mediaType, data, err := ParseDataURL(url)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.HasPrefix(mediaType, "image/") {
-		return nil, fmt.Errorf("%w: image of type %s", ErrUnsupported, mediaType)
-	}
-	return Block{"type": "image", "source": Block{"type": "base64", "media_type": mediaType, "data": data}}, nil
-}
-
-func documentBlock(file openai.FilePart) (Block, error) {
-	mediaType, data, err := ParseDataURL(file.FileData)
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case mediaType == "application/pdf":
-		block := Block{"type": "document", "source": Block{"type": "base64", "media_type": mediaType, "data": data}}
-		if file.Filename != "" {
-			block["title"] = file.Filename
-		}
-		return block, nil
-	case strings.HasPrefix(mediaType, "text/"):
-		decoded, err := base64.StdEncoding.DecodeString(data)
-		if err != nil {
-			return nil, fmt.Errorf("%w: file data is not base64", ErrUnsupported)
-		}
-		block := Block{"type": "document", "source": Block{"type": "text", "media_type": "text/plain", "data": string(decoded)}}
-		if file.Filename != "" {
-			block["title"] = file.Filename
-		}
-		return block, nil
-	default:
-		return nil, fmt.Errorf("%w: file of type %s", ErrUnsupported, mediaType)
-	}
+func textPart(text string) openai.ContentPart {
+	return openai.ContentPart{Type: "text", Text: text}
 }
 
 // ParseDataURL splits a base64 data: URL into its media type and data.

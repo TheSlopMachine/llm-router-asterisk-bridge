@@ -8,17 +8,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/account"
-	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/claude"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/conversation"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/failure"
-	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/install"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/login"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/openai"
 )
@@ -29,10 +26,14 @@ const maxRequestBody = 64 << 20
 // modelListTTL is how long the model list of an account stays cached.
 const modelListTTL = time.Hour
 
+// modelListTimeout bounds one model list of one account. A harness may
+// start a server and wait for its catalog.
+const modelListTimeout = 3 * time.Minute
+
 // Server serves the bridge API.
 type Server struct {
 	Token         string
-	Installer     *install.Installer
+	Harness       harness.Harness
 	Accounts      account.Store
 	Conversations *conversation.Manager
 	Logins        *login.Manager
@@ -49,44 +50,48 @@ type modelCache struct {
 }
 
 type cachedModels struct {
-	models  []claude.Model
+	cards   []Card
 	fetched time.Time
 }
 
-func (c *modelCache) get(slot string) ([]claude.Model, bool) {
+func (c *modelCache) get(slot string) ([]Card, bool) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	entry, found := c.entries[slot]
 	if !found || time.Since(entry.fetched) > modelListTTL {
 		return nil, false
 	}
-	return entry.models, true
+	return entry.cards, true
 }
 
-func (c *modelCache) put(slot string, models []claude.Model) {
+func (c *modelCache) put(slot string, cards []Card) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.entries == nil {
 		c.entries = map[string]cachedModels{}
 	}
-	c.entries[slot] = cachedModels{models: models, fetched: time.Now()}
+	c.entries[slot] = cachedModels{cards: cards, fetched: time.Now()}
 }
 
-func (c *modelCache) forget(slot string) {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	delete(c.entries, slot)
+// Forget drops the cached state of an account after its sign-in changed.
+func (s *Server) Forget(slot string) {
+	s.Conversations.CloseAccount(slot)
+	s.models.mutex.Lock()
+	delete(s.models.entries, slot)
+	s.models.mutex.Unlock()
 }
 
 // Handler returns the routes. Every route needs the bearer token.
 func (s *Server) Handler() http.Handler {
 	routes := http.NewServeMux()
 	routes.HandleFunc("GET /health", s.health)
+	routes.HandleFunc("GET /models", s.listModels)
 	routes.HandleFunc("GET /accounts", s.listAccounts)
 	routes.HandleFunc("GET /accounts/{slot}", s.accountStatus)
 	routes.HandleFunc("DELETE /accounts/{slot}", s.removeAccount)
 	routes.HandleFunc("GET /accounts/{slot}/models", s.accountModels)
 	routes.HandleFunc("POST /accounts/{slot}/login", s.startLogin)
+	routes.HandleFunc("GET /accounts/{slot}/login", s.loginStatus)
 	routes.HandleFunc("POST /accounts/{slot}/login/code", s.submitCode)
 	routes.HandleFunc("DELETE /accounts/{slot}/login", s.cancelLogin)
 	routes.HandleFunc("POST /accounts/{slot}/logout", s.logout)
@@ -102,12 +107,14 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) health(writer http.ResponseWriter, _ *http.Request) {
-	state, _, message := s.Installer.Status()
+	state, message := s.Harness.InstallState()
 	writeJSON(writer, http.StatusOK, map[string]any{
-		"status":         state,
-		"message":        message,
-		"claude_version": s.Installer.Version,
-		"live":           s.Conversations.Live(),
+		"harness": s.Harness.Name(),
+		"version": s.Harness.Version(),
+		"status":  state,
+		"message": message,
+		"sign_in": s.Harness.SignIn(),
+		"live":    s.Conversations.Live(),
 	})
 }
 
@@ -122,63 +129,99 @@ func (s *Server) listAccounts(writer http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) accountStatus(writer http.ResponseWriter, request *http.Request) {
 	slot := request.PathValue("slot")
-	response := map[string]any{"account": slot, "login": s.Logins.Status(slot)}
-	if !s.Accounts.Exists(slot) {
-		response["status"] = account.Status{AuthMethod: "none"}
+	response := map[string]any{"account": slot, "login": s.Logins.Status(request.Context(), slot)}
+	if !s.Accounts.Exists(slot) && s.Harness.SignIn() {
+		response["status"] = harness.AccountStatus{}
 		writeJSON(writer, http.StatusOK, response)
 		return
 	}
-	binary, err := s.Installer.Path()
+	home, err := s.Accounts.Home(slot)
 	if err != nil {
-		writeFailure(writer, err)
+		writeFailure(writer, failure.New(failure.InvalidRequest, "%v", err))
 		return
 	}
-	status, err := s.Accounts.ReadStatus(request.Context(), binary, slot)
+	status, err := s.Harness.Status(request.Context(), home)
 	if err != nil {
-		writeFailure(writer, failure.New(failure.Upstream, "%v", err))
+		writeFailure(writer, asFailure(err))
 		return
 	}
 	response["status"] = status
 	writeJSON(writer, http.StatusOK, response)
 }
 
-// accountModels lists the models Claude Code offers the account.
+// accountModels lists the models the harness offers one account.
 func (s *Server) accountModels(writer http.ResponseWriter, request *http.Request) {
 	slot := request.PathValue("slot")
-	if !s.Accounts.Exists(slot) {
-		writeFailure(writer, failure.New(failure.NotFound, "account %s does not exist", slot))
-		return
-	}
-	if models, found := s.models.get(slot); found {
-		writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "models": models})
-		return
-	}
-	binary, err := s.Installer.Path()
+	cards, err := s.cards(request.Context(), slot)
 	if err != nil {
 		writeFailure(writer, err)
 		return
 	}
-	directory, err := s.Accounts.ConfigDir(slot)
-	if err != nil {
-		writeFailure(writer, failure.New(failure.InvalidRequest, "%v", err))
+	writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "models": cards})
+}
+
+// listModels lists the union of the models of the accounts named in the
+// query, in first-seen order. It fails only when no account answers.
+func (s *Server) listModels(writer http.ResponseWriter, request *http.Request) {
+	slots := strings.Split(request.URL.Query().Get("accounts"), ",")
+	union := []Card{}
+	seen := map[string]bool{}
+	failures := []*failure.Error{}
+	for _, slot := range slots {
+		if slot == "" {
+			continue
+		}
+		cards, err := s.cards(request.Context(), slot)
+		if err != nil {
+			known := asFailure(err)
+			if known.Account == "" {
+				known.Account = slot
+			}
+			failures = append(failures, known)
+			continue
+		}
+		for _, card := range cards {
+			if !seen[card.Name] {
+				seen[card.Name] = true
+				union = append(union, card)
+			}
+		}
+	}
+	if len(union) == 0 && len(failures) > 0 {
+		writeJSON(writer, failures[0].Code.Status(), map[string]any{"error": failures[0], "account_failures": failures})
 		return
 	}
-	ctx, cancel := context.WithTimeout(request.Context(), time.Minute)
+	writeJSON(writer, http.StatusOK, map[string]any{"models": union, "account_failures": failures})
+}
+
+func (s *Server) cards(ctx context.Context, slot string) ([]Card, error) {
+	if !s.Accounts.Exists(slot) && s.Harness.SignIn() {
+		return nil, &failure.Error{Code: failure.NotFound, Message: "the account does not exist", Account: slot}
+	}
+	if cards, found := s.models.get(slot); found {
+		return cards, nil
+	}
+	home, err := s.Accounts.Home(slot)
+	if err != nil {
+		return nil, failure.New(failure.InvalidRequest, "%v", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, modelListTimeout)
 	defer cancel()
-	models, err := claude.ListModels(ctx, claude.Options{Binary: binary, ConfigDir: directory, WorkDir: directory})
+	models, err := s.Harness.Models(ctx, home)
 	if err != nil {
-		writeFailure(writer, failure.New(failure.Upstream, "list models: %v", err))
-		return
+		known := asFailure(err)
+		known.Message = "list models: " + known.Message
+		return nil, known
 	}
-	s.models.put(slot, models)
-	writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "models": models})
+	cards := Cards(models)
+	s.models.put(slot, cards)
+	return cards, nil
 }
 
 func (s *Server) removeAccount(writer http.ResponseWriter, request *http.Request) {
 	slot := request.PathValue("slot")
 	s.Logins.Cancel(slot)
-	s.Conversations.CloseAccount(slot)
-	s.models.forget(slot)
+	s.Forget(slot)
 	if err := s.Accounts.Remove(slot); err != nil {
 		writeFailure(writer, failure.New(failure.InvalidRequest, "%v", err))
 		return
@@ -195,6 +238,10 @@ func (s *Server) startLogin(writer http.ResponseWriter, request *http.Request) {
 	writeJSON(writer, http.StatusOK, status)
 }
 
+func (s *Server) loginStatus(writer http.ResponseWriter, request *http.Request) {
+	writeJSON(writer, http.StatusOK, s.Logins.Status(request.Context(), request.PathValue("slot")))
+}
+
 func (s *Server) submitCode(writer http.ResponseWriter, request *http.Request) {
 	var body struct {
 		Code string `json:"code"`
@@ -203,15 +250,10 @@ func (s *Server) submitCode(writer http.ResponseWriter, request *http.Request) {
 		writeFailure(writer, failure.New(failure.InvalidRequest, "body must be {\"code\": string}"))
 		return
 	}
-	slot := request.PathValue("slot")
-	status, err := s.Logins.SubmitCode(request.Context(), slot, body.Code)
+	status, err := s.Logins.SubmitCode(request.Context(), request.PathValue("slot"), body.Code)
 	if err != nil {
 		writeFailure(writer, err)
 		return
-	}
-	if status.State == login.Succeeded {
-		s.Conversations.CloseAccount(slot)
-		s.models.forget(slot)
 	}
 	writeJSON(writer, http.StatusOK, status)
 }
@@ -227,30 +269,22 @@ func (s *Server) logout(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "logged_out": true})
 		return
 	}
-	binary, err := s.Installer.Path()
-	if err != nil {
-		writeFailure(writer, err)
-		return
-	}
-	directory, err := s.Accounts.ConfigDir(slot)
+	home, err := s.Accounts.Home(slot)
 	if err != nil {
 		writeFailure(writer, failure.New(failure.InvalidRequest, "%v", err))
 		return
 	}
-	s.Conversations.CloseAccount(slot)
-	s.models.forget(slot)
-	ctx, cancel := context.WithTimeout(request.Context(), 30*time.Second)
-	defer cancel()
-	command := exec.CommandContext(ctx, binary, "auth", "logout")
-	command.Dir = directory
-	command.Env = claude.Options{ConfigDir: directory}.Environment(os.Environ())
-	if output, err := command.CombinedOutput(); err != nil {
-		writeFailure(writer, failure.New(failure.Upstream, "claude auth logout: %v: %s", err, strings.TrimSpace(login.Clean(string(output)))))
+	s.Forget(slot)
+	if err := s.Harness.Logout(request.Context(), home); err != nil {
+		writeFailure(writer, err)
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "logged_out": true})
 }
 
+// chat serves a chat completion. The reply also names the accounts that
+// failed before the serving one: account_failures in the unary body, in
+// an error body and in the last stream event before [DONE].
 func (s *Server) chat(writer http.ResponseWriter, request *http.Request) {
 	var body openai.ChatRequest
 	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, maxRequestBody)).Decode(&body); err != nil {
@@ -262,27 +296,26 @@ func (s *Server) chat(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	collected := &collector{}
-	used, err := s.Conversations.Complete(request.Context(), &body, collected.add)
+	outcome, err := s.Conversations.Complete(request.Context(), &body, collected.add)
+	failures := failureList(outcome)
 	if err != nil {
-		s.logFailure(err, used)
-		writeFailure(writer, err)
+		s.logFailure(err, outcome)
+		known := asFailure(err)
+		writeJSON(writer, known.Code.Status(), map[string]any{"error": known, "account_failures": failures})
 		return
 	}
-	writer.Header().Set("X-Asterisk-Account", used)
-	writeJSON(writer, http.StatusOK, collected.response())
+	writer.Header().Set("X-Asterisk-Account", outcome.Account)
+	writeJSON(writer, http.StatusOK, struct {
+		openai.ChatResponse
+		AccountFailures []*failure.Error `json:"account_failures"`
+	}{collected.response(), failures})
 }
 
 func (s *Server) stream(writer http.ResponseWriter, request *http.Request, body *openai.ChatRequest) {
 	flusher, _ := writer.(http.Flusher)
 	started := false
-	emit := func(chunk openai.Chunk) error {
-		if !started {
-			writer.Header().Set("Content-Type", "text/event-stream")
-			writer.Header().Set("Cache-Control", "no-cache")
-			writer.WriteHeader(http.StatusOK)
-			started = true
-		}
-		encoded, err := json.Marshal(chunk)
+	write := func(value any) error {
+		encoded, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
@@ -294,23 +327,41 @@ func (s *Server) stream(writer http.ResponseWriter, request *http.Request, body 
 		}
 		return nil
 	}
-	used, err := s.Conversations.Complete(request.Context(), body, emit)
-	if err != nil {
-		s.logFailure(err, used)
+	emit := func(chunk openai.Chunk) error {
 		if !started {
-			writeFailure(writer, err)
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writer.Header().Set("Cache-Control", "no-cache")
+			writer.WriteHeader(http.StatusOK)
+			started = true
+		}
+		return write(chunk)
+	}
+	outcome, err := s.Conversations.Complete(request.Context(), body, emit)
+	failures := failureList(outcome)
+	if err != nil {
+		s.logFailure(err, outcome)
+		known := asFailure(err)
+		if !started {
+			writeJSON(writer, known.Code.Status(), map[string]any{"error": known, "account_failures": failures})
 			return
 		}
-		encoded, _ := json.Marshal(map[string]any{"error": asFailure(err)})
-		_, _ = writer.Write([]byte("data: " + string(encoded) + "\n\n"))
+		_ = write(map[string]any{"error": known, "account_failures": failures})
 		return
 	}
+	_ = write(map[string]any{"account_failures": failures})
 	_, _ = writer.Write([]byte("data: [DONE]\n\n"))
 }
 
-func (s *Server) logFailure(err error, used string) {
+func failureList(outcome conversation.Outcome) []*failure.Error {
+	if outcome.Failures == nil {
+		return []*failure.Error{}
+	}
+	return outcome.Failures
+}
+
+func (s *Server) logFailure(err error, outcome conversation.Outcome) {
 	known := asFailure(err)
-	s.Logger.Warn("chat failed", "code", known.Code, "account", known.Account, "fallback_account", used, "message", known.Message)
+	s.Logger.Warn("chat failed", "code", known.Code, "account", known.Account, "last_account", outcome.Account, "message", known.Message)
 }
 
 // collector builds a unary response from the chunks of a reply.

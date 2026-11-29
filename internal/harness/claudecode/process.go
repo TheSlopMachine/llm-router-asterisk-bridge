@@ -1,4 +1,4 @@
-package claude
+package claudecode
 
 import (
 	"bufio"
@@ -12,14 +12,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/relay"
 )
 
-// RelayServer is the MCP server name Claude Code sees. Its tools reach the
-// model as mcp__router__<name>.
-const RelayServer = "router"
-
 // ToolPrefix starts the name of every relay tool as the model sees it.
-const ToolPrefix = "mcp__" + RelayServer + "__"
+const ToolPrefix = "mcp__" + relay.ServerName + "__"
 
 // maxLine bounds one stream-json line. Replies with large tool arguments
 // stay below it.
@@ -75,7 +74,7 @@ func (o Options) Arguments() []string {
 		arguments = append(arguments, "--model", o.Model)
 	}
 	if o.MCPConfig != "" {
-		arguments = append(arguments, "--mcp-config", o.MCPConfig, "--allowedTools", "mcp__"+RelayServer)
+		arguments = append(arguments, "--mcp-config", o.MCPConfig, "--allowedTools", "mcp__"+relay.ServerName)
 	}
 	if o.Effort != "" {
 		arguments = append(arguments, "--effort", o.Effort)
@@ -139,7 +138,7 @@ type Process struct {
 	stdin   io.WriteCloser
 	events  chan Event
 	done    chan struct{}
-	stderr  *tail
+	stderr  *harness.Tail
 
 	writeMutex sync.Mutex
 	closeOnce  sync.Once
@@ -168,7 +167,7 @@ func Start(ctx context.Context, options Options) (*Process, error) {
 		stdin:   stdin,
 		events:  make(chan Event, 256),
 		done:    make(chan struct{}),
-		stderr:  &tail{limit: 16 << 10},
+		stderr:  &harness.Tail{Limit: 16 << 10},
 	}
 	command.Stderr = process.stderr
 	if err := command.Start(); err != nil {
@@ -256,36 +255,4 @@ func (p *Process) Kill() {
 }
 
 // Failure describes how the process ended, with the end of its stderr.
-func (p *Process) Failure() string {
-	message := strings.TrimSpace(p.stderr.String())
-	if p.waitError != nil {
-		if message == "" {
-			return p.waitError.Error()
-		}
-		return p.waitError.Error() + ": " + message
-	}
-	return message
-}
-
-// tail keeps the last bytes written to it.
-type tail struct {
-	mutex  sync.Mutex
-	limit  int
-	buffer []byte
-}
-
-func (t *tail) Write(data []byte) (int, error) {
-	t.mutex.Lock()
-	defer t.mutex.Unlock()
-	t.buffer = append(t.buffer, data...)
-	if len(t.buffer) > t.limit {
-		t.buffer = t.buffer[len(t.buffer)-t.limit:]
-	}
-	return len(data), nil
-}
-
-func (t *tail) String() string {
-	t.mutex.Lock()
-	defer t.mutex.Unlock()
-	return string(t.buffer)
-}
+func (p *Process) Failure() string { return p.stderr.ExitMessage(p.waitError) }

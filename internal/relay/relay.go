@@ -1,4 +1,4 @@
-// Package relay serves the client's tools to Claude Code as an MCP server.
+// Package relay serves the client's tools to the harness as an MCP server.
 //
 // Each conversation gets its own MCP server. A tool call does not run
 // anything: it waits until the client returns the tool result in its next
@@ -16,15 +16,19 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/claude"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/openai"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/transcript"
 )
+
+// ServerName is the MCP server name every harness sees.
+const ServerName = "router"
 
 // ErrSchema marks a tool whose parameters are not a JSON object schema.
 var ErrSchema = errors.New("tool parameters must be a JSON object schema")
@@ -32,9 +36,9 @@ var ErrSchema = errors.New("tool parameters must be a JSON object schema")
 // ErrClosed reports a call on a closed conversation.
 var ErrClosed = errors.New("conversation closed")
 
-// maxNameLength is the longest tool name the API takes, less the relay
-// prefix.
-const maxNameLength = 64 - len(claude.ToolPrefix)
+// maxNameLength is the longest tool name the API takes, less the longest
+// prefix a harness puts before relay tools.
+const maxNameLength = 64 - len("mcp__"+ServerName+"__")
 
 var invalidNameCharacters = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 
@@ -135,7 +139,9 @@ type Session struct {
 }
 
 type call struct {
-	toolUseID string
+	// ids are the string values of the call metadata. A harness may put
+	// the tool call id among them.
+	ids       []string
 	name      string
 	arguments string
 	result    chan Result
@@ -148,19 +154,9 @@ type delivery struct {
 	result    Result
 }
 
-// Config returns the --mcp-config JSON that points Claude Code at this
-// session.
-func (s *Session) Config(baseURL string) string {
-	encoded, _ := json.Marshal(map[string]any{
-		"mcpServers": map[string]any{
-			claude.RelayServer: map[string]any{
-				"type":    "http",
-				"url":     baseURL + "/mcp/" + s.id,
-				"headers": map[string]string{"Authorization": "Bearer " + s.secret},
-			},
-		},
-	})
-	return string(encoded)
+// Endpoint returns the MCP endpoint of this session.
+func (s *Session) Endpoint(baseURL string) harness.Relay {
+	return harness.Relay{URL: baseURL + "/mcp/" + s.id, Secret: s.secret}
 }
 
 // SetTools makes the session serve exactly these tools. Unchanged tools stay
@@ -205,38 +201,34 @@ func (s *Session) SetTools(tools []openai.Tool) error {
 	return nil
 }
 
-// ClientName maps a tool name the model used back to the client's name.
-func (s *Session) ClientName(modelName string) (string, bool) {
-	name, found := strings.CutPrefix(modelName, claude.ToolPrefix)
-	if !found {
-		return "", false
-	}
+// ClientName maps a relay tool name back to the client's name.
+func (s *Session) ClientName(relayName string) (string, bool) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	client, known := s.clientNames[name]
+	client, known := s.clientNames[relayName]
 	return client, known
 }
 
-// Deliver answers the call with this tool use id. A call that has not
-// arrived yet takes the result when it does.
-func (s *Session) Deliver(toolUseID, modelName, arguments string, result Result) {
-	name := strings.TrimPrefix(modelName, claude.ToolPrefix)
+// Deliver answers the call with this tool use id, or else the waiting call
+// with this relay tool name and these arguments. A call that has not arrived
+// yet takes the result when it does.
+func (s *Session) Deliver(toolUseID, relayName, arguments string, result Result) {
 	arguments = normalizeArguments(arguments)
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	for index, waiting := range s.pending {
-		if waiting.toolUseID != "" && waiting.toolUseID == toolUseID {
+		if toolUseID != "" && slices.Contains(waiting.ids, toolUseID) {
 			s.answer(index, result)
 			return
 		}
 	}
 	for index, waiting := range s.pending {
-		if waiting.toolUseID == "" && waiting.name == name && waiting.arguments == arguments {
+		if waiting.name == relayName && waiting.arguments == arguments {
 			s.answer(index, result)
 			return
 		}
 	}
-	s.ready = append(s.ready, delivery{toolUseID: toolUseID, name: name, arguments: arguments, result: result})
+	s.ready = append(s.ready, delivery{toolUseID: toolUseID, name: relayName, arguments: arguments, result: result})
 }
 
 func (s *Session) answer(index int, result Result) {
@@ -248,13 +240,13 @@ func (s *Session) answer(index int, result Result) {
 func (s *Session) handle(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	name := request.Params.Name
 	arguments := normalizeArguments(string(request.Params.Arguments))
-	toolUseID := toolUseIDFromMeta(request.Params.Meta)
+	ids := metaStrings(request.Params.Meta)
 	s.mutex.Lock()
-	if result, found := s.takeReady(toolUseID, name, arguments); found {
+	if result, found := s.takeReady(ids, name, arguments); found {
 		s.mutex.Unlock()
 		return callResult(result), nil
 	}
-	waiting := &call{toolUseID: toolUseID, name: name, arguments: arguments, result: make(chan Result, 1)}
+	waiting := &call{ids: ids, name: name, arguments: arguments, result: make(chan Result, 1)}
 	s.pending = append(s.pending, waiting)
 	s.mutex.Unlock()
 	select {
@@ -268,9 +260,9 @@ func (s *Session) handle(ctx context.Context, request *mcp.CallToolRequest) (*mc
 	}
 }
 
-func (s *Session) takeReady(toolUseID, name, arguments string) (Result, bool) {
+func (s *Session) takeReady(ids []string, name, arguments string) (Result, bool) {
 	for index, ready := range s.ready {
-		if toolUseID != "" && ready.toolUseID == toolUseID {
+		if ready.toolUseID != "" && slices.Contains(ids, ready.toolUseID) {
 			s.ready = append(s.ready[:index], s.ready[index+1:]...)
 			return ready.result, true
 		}
@@ -343,14 +335,16 @@ func normalizeArguments(arguments string) string {
 	return transcript.CanonicalArguments(arguments)
 }
 
-// toolUseIDFromMeta finds the tool use id Claude Code may attach to a call.
-func toolUseIDFromMeta(meta mcp.Meta) string {
+// metaStrings returns the string values of the call metadata. Claude Code
+// puts the tool use id there.
+func metaStrings(meta mcp.Meta) []string {
+	var values []string
 	for _, value := range meta {
-		if text, ok := value.(string); ok && strings.HasPrefix(text, "toolu_") {
-			return text
+		if text, ok := value.(string); ok && text != "" {
+			values = append(values, text)
 		}
 	}
-	return ""
+	return values
 }
 
 func callResult(result Result) *mcp.CallToolResult {

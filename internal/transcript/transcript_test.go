@@ -63,31 +63,29 @@ func TestFreshMovesToolResultsIntoHistory(t *testing.T) {
 		{Role: "assistant", ToolCalls: []openai.ToolCall{{ID: "toolu_1", Function: openai.FunctionCall{Name: "weather", Arguments: "{}"}}}},
 	}
 	tail := []openai.Message{{Role: "tool", ToolCallID: "toolu_1", Content: openai.TextContent("sunny")}}
-	blocks, err := Fresh(history, tail, "")
+	parts, err := FreshParts(history, tail, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := blocks[0]["text"].(string)
+	text := parts[0].Text
 	if !strings.Contains(text, `<tool_call id="toolu_1" name="weather">{}</tool_call>`) || !strings.Contains(text, "sunny") {
 		t.Fatalf("history lacks the tool exchange: %s", text)
 	}
 }
 
-func TestBlocksConvertImagesAndDocuments(t *testing.T) {
-	parts := []openai.ContentPart{
-		{Type: "text", Text: "look"},
-		{Type: "image_url", ImageURL: &openai.ImageURL{URL: "data:image/png;base64,AAAA"}},
-		{Type: "image_url", ImageURL: &openai.ImageURL{URL: "https://example.com/a.png"}},
-		{Type: "file", File: &openai.FilePart{Filename: "a.pdf", FileData: "data:application/pdf;base64,JVBE"}},
+func TestTailPartsWrapApplicationNotesAndRequirements(t *testing.T) {
+	tail := []openai.Message{
+		{Role: "system", Content: openai.TextContent("be brief")},
+		{Role: "user", Content: json.RawMessage(`[{"type":"text","text":""},{"type":"text","text":"hi"}]`)},
 	}
-	blocks, err := Blocks(parts)
+	parts, err := TailParts(tail, "Reply with JSON.")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(blocks) != 4 || blocks[1]["type"] != "image" || blocks[3]["type"] != "document" {
-		t.Fatalf("unexpected blocks: %v", blocks)
+	if len(parts) != 3 || !strings.Contains(parts[0].Text, "<application_note>") || parts[1].Text != "hi" || !strings.Contains(parts[2].Text, "<reply_requirements>") {
+		t.Fatalf("parts %+v", parts)
 	}
-	if _, err := Blocks([]openai.ContentPart{{Type: "input_audio", InputAudio: &openai.InputAudio{Data: "AA"}}}); err == nil {
-		t.Fatal("audio passed")
+	if _, err := TailParts([]openai.Message{{Role: "assistant"}}, ""); err == nil {
+		t.Fatal("an assistant message in the tail passed")
 	}
 }

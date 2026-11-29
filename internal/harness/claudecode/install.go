@@ -1,7 +1,4 @@
-// Package install downloads the official Claude Code binary of a pinned
-// version from Anthropic's release server and checks it against the
-// release manifest. The bridge image never contains Claude Code.
-package install
+package claudecode
 
 import (
 	"context"
@@ -20,6 +17,7 @@ import (
 	"time"
 
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/failure"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
 )
 
 // DefaultBaseURL is Anthropic's release server.
@@ -27,17 +25,9 @@ const DefaultBaseURL = "https://downloads.claude.ai/claude-code-releases"
 
 var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 
-// State is the install progress.
-type State string
-
-// Install states.
-const (
-	Installing State = "installing"
-	Ready      State = "ready"
-	Failed     State = "failed"
-)
-
-// Installer keeps one Claude Code version installed.
+// Installer downloads the official Claude Code binary of a pinned version
+// from Anthropic's release server and checks it against the release
+// manifest. The bridge image never contains Claude Code.
 type Installer struct {
 	Version   string
 	Directory string
@@ -48,7 +38,7 @@ type Installer struct {
 	Platform string
 
 	mutex   sync.Mutex
-	state   State
+	state   harness.State
 	path    string
 	message string
 }
@@ -71,11 +61,11 @@ func (i *Installer) platform() (string, error) {
 
 // Status reports the state, the binary path when ready and the failure
 // message when failed.
-func (i *Installer) Status() (State, string, string) {
+func (i *Installer) Status() (harness.State, string, string) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 	if i.state == "" {
-		return Installing, "", ""
+		return harness.Installing, "", ""
 	}
 	return i.state, i.path, i.message
 }
@@ -84,9 +74,9 @@ func (i *Installer) Status() (State, string, string) {
 func (i *Installer) Path() (string, error) {
 	state, path, message := i.Status()
 	switch state {
-	case Ready:
+	case harness.Ready:
 		return path, nil
-	case Failed:
+	case harness.Failed:
 		return "", failure.New(failure.NotReady, "Claude Code %s failed to install: %s", i.Version, message)
 	default:
 		return "", failure.New(failure.NotReady, "Claude Code %s is installing", i.Version)
@@ -99,9 +89,9 @@ func (i *Installer) Run(ctx context.Context) {
 		path, err := i.install(ctx)
 		i.mutex.Lock()
 		if err == nil {
-			i.state, i.path, i.message = Ready, path, ""
+			i.state, i.path, i.message = harness.Ready, path, ""
 		} else {
-			i.state, i.message = Failed, err.Error()
+			i.state, i.message = harness.Failed, err.Error()
 		}
 		i.mutex.Unlock()
 		if err == nil {

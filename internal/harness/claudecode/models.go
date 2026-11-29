@@ -1,4 +1,4 @@
-package claude
+package claudecode
 
 import (
 	"context"
@@ -6,27 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-)
 
-// Model is one model Claude Code offers an account.
-type Model struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name"`
-	Description string `json:"description,omitempty"`
-	// Efforts lists the --effort levels the model takes, lowest first.
-	Efforts          []string `json:"efforts"`
-	AdaptiveThinking bool     `json:"adaptive_thinking"`
-}
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
+)
 
 // reportedModel is one entry of the initialize response.
 type reportedModel struct {
-	Value                    string   `json:"value"`
-	ResolvedModel            string   `json:"resolvedModel"`
-	DisplayName              string   `json:"displayName"`
-	Description              string   `json:"description"`
-	SupportsEffort           bool     `json:"supportsEffort"`
-	SupportedEffortLevels    []string `json:"supportedEffortLevels"`
-	SupportsAdaptiveThinking bool     `json:"supportsAdaptiveThinking"`
+	Value                 string   `json:"value"`
+	ResolvedModel         string   `json:"resolvedModel"`
+	DisplayName           string   `json:"displayName"`
+	Description           string   `json:"description"`
+	SupportsEffort        bool     `json:"supportsEffort"`
+	SupportedEffortLevels []string `json:"supportedEffortLevels"`
 }
 
 const modelsRequestID = "models"
@@ -34,7 +25,7 @@ const modelsRequestID = "models"
 // ListModels asks Claude Code which models the account may use. The list is
 // the answer to the initialize control request: no model is called. The
 // options need Binary, ConfigDir and WorkDir.
-func ListModels(ctx context.Context, options Options) ([]Model, error) {
+func ListModels(ctx context.Context, options Options) ([]harness.Model, error) {
 	options.NonessentialTraffic = true
 	process, err := Start(ctx, options)
 	if err != nil {
@@ -92,7 +83,7 @@ func ListModels(ctx context.Context, options Options) ([]Model, error) {
 // such as "opus" resolve to full ids. The "default" entry repeats another
 // model under a generic name, so it counts only when nothing else lists
 // that model.
-func accountModels(reported []reportedModel) []Model {
+func accountModels(reported []reportedModel) []harness.Model {
 	ordered := make([]reportedModel, 0, len(reported))
 	var defaults []reportedModel
 	for _, entry := range reported {
@@ -103,7 +94,7 @@ func accountModels(reported []reportedModel) []Model {
 		ordered = append(ordered, entry)
 	}
 	ordered = append(ordered, defaults...)
-	models := []Model{}
+	models := []harness.Model{}
 	seen := map[string]bool{}
 	for _, entry := range ordered {
 		id := entry.ResolvedModel
@@ -118,12 +109,12 @@ func accountModels(reported []reportedModel) []Model {
 		if entry.SupportsEffort {
 			efforts = append(efforts, entry.SupportedEffortLevels...)
 		}
-		models = append(models, Model{
-			ID:               id,
-			DisplayName:      entry.DisplayName,
-			Description:      entry.Description,
-			Efforts:          efforts,
-			AdaptiveThinking: entry.SupportsAdaptiveThinking,
+		models = append(models, harness.Model{
+			ID:          id,
+			DisplayName: "Claude " + entry.DisplayName,
+			Description: entry.Description,
+			Efforts:     efforts,
+			Input:       []string{"text", "image", "file"},
 		})
 	}
 	return models

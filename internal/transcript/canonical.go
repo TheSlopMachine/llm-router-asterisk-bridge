@@ -1,5 +1,5 @@
 // Package transcript turns chat messages into stable hashes and into the
-// content blocks Claude Code reads.
+// user turns a harness reads.
 //
 // A prefix hash identifies a conversation up to one message. The bridge
 // stores the hash of every reply it produced. A later request whose prefix
