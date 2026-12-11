@@ -71,7 +71,7 @@ func (h *Harness) Start(ctx context.Context, launch harness.Launch) (harness.Ses
 	if !found {
 		stream.Close()
 		current.Kill()
-		return nil, failure.New(failure.InvalidRequest, "opencode has no model %s/%s", providerID, modelID)
+		return nil, failure.New(failure.NotFound, "opencode has no model %s/%s", providerID, modelID)
 	}
 	var created struct {
 		ID string `json:"id"`
@@ -229,6 +229,9 @@ func (t *turn) handle(incoming event) []harness.Event {
 		return []harness.Event{{Kind: harness.ReasoningDelta, Text: data.Delta}}
 	case "session.tool.input.started":
 		name, relayTool := strings.CutPrefix(data.Name, toolPrefix)
+		if !relayTool && data.Name == listedTool {
+			return nil
+		}
 		if !relayTool {
 			return []harness.Event{harness.Fail(failure.New(failure.Upstream, "OpenCode offered the tool %s; the bridge allows relay tools only", data.Name))}
 		}
@@ -309,6 +312,10 @@ func classify(failed *structured) *failure.Error {
 			result.ResetAt = time.Now().Add(time.Duration(failed.RetryAfterMs) * time.Millisecond).Unix()
 		}
 		return result
+	// The gateway answers a retired model with 410 even while the catalog
+	// OpenCode loaded still lists it.
+	case failed.Type == "provider.no-route" || failed.Status == 410:
+		return failure.New(failure.NotFound, "%s", message)
 	case failed.Status == 400 || failed.Status == 413:
 		return failure.New(failure.InvalidRequest, "%s", message)
 	case failed.Status == 503 || failed.Status == 529:

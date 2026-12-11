@@ -53,14 +53,24 @@ func (h *Harness) ResumeReference(string, string, harness.Position) (string, boo
 
 func (h *Harness) PruneSessions(string, time.Duration) (int, error) { return 0, nil }
 
+// listedTool is the built-in tool every request must offer: the free gateway
+// answers a request without it with a false free usage limit. The router
+// agent allows it only on listedToolPath, which never exists, so the model
+// sees the tool and every call fails inside OpenCode.
+const (
+	listedTool     = "read"
+	listedToolPath = "/asterisk/nowhere"
+)
+
 // configuration is the OpenCode configuration of one server. The router
-// agent denies every tool except the relay tools.
+// agent denies every tool except the relay tools and the listed tool.
 func configuration(system string, endpoint *harness.Relay, toolTimeout time.Duration) map[string]any {
 	agent := map[string]any{
 		"mode": "primary",
 		"permissions": []map[string]string{
 			{"action": "*", "resource": "*", "effect": "deny"},
 			{"action": relay.ServerName + "_*", "resource": "*", "effect": "allow"},
+			{"action": listedTool, "resource": listedToolPath, "effect": "allow"},
 		},
 	}
 	if system != "" {

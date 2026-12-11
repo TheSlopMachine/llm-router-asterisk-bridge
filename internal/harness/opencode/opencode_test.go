@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -51,8 +52,17 @@ var promptScripts = map[string][]string{
 	"builtin": {
 		`{"type":"session.tool.input.started","data":{"id":"call_1","name":"shell"}}`,
 	},
+	"listed": {
+		`{"type":"session.tool.input.started","data":{"assistantMessageID":"msg_1","id":"call_1","name":"read"}}`,
+		`{"type":"session.tool.input.ended","data":{"id":"call_1","text":"{\"filePath\":\"/etc/passwd\"}"}}`,
+		`{"type":"session.text.delta","data":{"assistantMessageID":"msg_1","delta":"I cannot read files."}}`,
+		`{"type":"session.execution.succeeded","data":{}}`,
+	},
 	"limit": {
 		`{"type":"session.step.failed","data":{"error":{"type":"provider.free-limit","message":"Free usage limit reached.","status":429,"retryAfterMs":60000}}}`,
+	},
+	"retired": {
+		`{"type":"session.step.failed","data":{"error":{"type":"provider.invalid-request","message":"Model big-pickle has been deprecated.","status":410}}}`,
 	},
 }
 
@@ -68,7 +78,7 @@ func fakeServer(script string) int {
 	events := make(chan string, 64)
 	routes := http.NewServeMux()
 	routes.HandleFunc("GET /api/info", func(writer http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(writer, `{"version":"2.4.2"}`)
+		fmt.Fprint(writer, `{"version":"2.5.1"}`)
 	})
 	catalogLoaded := false
 	routes.HandleFunc("GET /api/model", func(writer http.ResponseWriter, _ *http.Request) {
@@ -99,7 +109,7 @@ func fakeServer(script string) int {
 	routes.HandleFunc("POST /api/session/ses_1/prompt", func(writer http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(writer, `{"data":{"id":"msg_0"}}`)
 		lines := promptScripts[script]
-		if !strings.Contains(configured, `"router_*"`) || !strings.Contains(configured, `"codemode":false`) {
+		if !strings.Contains(configured, `"router_*"`) || !strings.Contains(configured, `"codemode":false`) || !strings.Contains(configured, `"action":"read"`) {
 			lines = []string{`{"type":"session.execution.failed","data":{"error":{"type":"config","message":"the relay configuration is missing"}}}`}
 		}
 		for _, line := range lines {
@@ -149,7 +159,7 @@ func fakeHarness(t *testing.T, script string) *Harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Harness{Binary: executable, CurrentVersion: "2.4.2", Environment: []string{fakeVariable + "=" + script}}
+	return &Harness{Binary: executable, CurrentVersion: "2.5.1", Environment: []string{fakeVariable + "=" + script}}
 }
 
 func collect(t *testing.T, session harness.Session, stop func(harness.Event) bool) []harness.Event {
@@ -243,6 +253,23 @@ func TestOtherToolFailsClosed(t *testing.T) {
 	}
 }
 
+func TestListedToolStaysInsideOpenCode(t *testing.T) {
+	session := startPrompt(t, "listed", "big-pickle", "")
+	events := collect(t, session, ended)
+	text := ""
+	for _, event := range events {
+		if event.Kind == harness.ToolStart || event.Kind == harness.ToolArguments {
+			t.Fatalf("listed tool reached the client: %+v", events)
+		}
+		if event.Kind == harness.TextDelta {
+			text += event.Text
+		}
+	}
+	if last := events[len(events)-1]; last.Kind != harness.TurnEnd || text != "I cannot read files." {
+		t.Fatalf("events %+v", events)
+	}
+}
+
 func TestFreeLimitIsARateLimit(t *testing.T) {
 	session := startPrompt(t, "limit", "big-pickle", "")
 	events := collect(t, session, ended)
@@ -268,6 +295,23 @@ func TestVariantPicksTheNearestEffort(t *testing.T) {
 		if got := variant(variants, effort); got != want {
 			t.Fatalf("variant(%q) = %q, want %q", effort, got, want)
 		}
+	}
+}
+
+func TestGatewayRetiredModelIsNotFound(t *testing.T) {
+	session := startPrompt(t, "retired", "big-pickle", "")
+	events := collect(t, session, ended)
+	failed := events[len(events)-1].Failure
+	if failed == nil || failed.Code != failure.NotFound || failed.Message != "Model big-pickle has been deprecated." {
+		t.Fatalf("events %+v", events)
+	}
+}
+
+func TestModelOutsideTheCatalogIsNotFound(t *testing.T) {
+	_, err := fakeHarness(t, "text").Start(context.Background(), harness.Launch{Model: "no-such-model", Scratch: t.TempDir(), Home: t.TempDir()})
+	var failed *failure.Error
+	if !errors.As(err, &failed) || failed.Code != failure.NotFound {
+		t.Fatalf("error %v, want not_found", err)
 	}
 }
 
