@@ -188,7 +188,28 @@ const (
 	TurnEnd
 	// TurnFailed ends the reply with Failure.
 	TurnFailed
+	// Limits carries the usage limit windows the CLI reported for the
+	// account.
+	Limits
 )
+
+// Window is one usage limit window of an account, as the CLI reports it.
+type Window struct {
+	// Name is the window id: primary or secondary for Codex, the rate
+	// limit type for Claude Code, free for OpenCode.
+	Name string `json:"name"`
+	// Status is the state Claude Code reports: allowed, allowed_warning or
+	// rejected. Other harnesses set rejected on a limit failure only.
+	Status string `json:"status,omitempty"`
+	// UsedPercent is the share of the window used, 0 to 100 (Codex).
+	UsedPercent *float64 `json:"used_percent,omitempty"`
+	// Utilization is the utilization Claude Code reports, as sent.
+	Utilization *float64 `json:"utilization,omitempty"`
+	// WindowMinutes is the window length (Codex).
+	WindowMinutes int `json:"window_minutes,omitempty"`
+	// ResetsAt is the Unix time the window resets, when known.
+	ResetsAt int64 `json:"resets_at,omitempty"`
+}
 
 // Event is one session event.
 type Event struct {
@@ -202,6 +223,8 @@ type Event struct {
 	StopReason string
 	Position   string
 	Failure    *failure.Error
+	// Windows are the limit windows of a Limits event.
+	Windows []Window
 }
 
 // ToolCall is one relay tool call of the model.

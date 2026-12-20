@@ -26,6 +26,7 @@ import (
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/account"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/failure"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/limits"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/openai"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/relay"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/transcript"
@@ -48,7 +49,9 @@ type Config struct {
 	IdleTimeout       time.Duration
 	ToolTimeout       time.Duration
 	SessionMaxAge     time.Duration
-	Logger            *slog.Logger
+	// Limits receives the limit windows the sessions report.
+	Limits *limits.Store
+	Logger *slog.Logger
 }
 
 // Emit receives the chunks of one reply.
@@ -115,6 +118,9 @@ type Manager struct {
 
 // New returns a manager. The relay server must be the one RelayURL serves.
 func New(config Config, relayServer *relay.Server) (*Manager, error) {
+	if config.Limits == nil {
+		return nil, errors.New("the manager needs a limits store")
+	}
 	index, err := OpenIndex(filepath.Join(config.DataDir, "index.jsonl"), config.SessionMaxAge)
 	if err != nil {
 		return nil, fmt.Errorf("open session index: %w", err)
@@ -178,6 +184,7 @@ func (m *Manager) Complete(ctx context.Context, request *openai.ChatRequest, emi
 		if known.Account == "" {
 			known.Account = selected.account
 		}
+		m.config.Limits.RecordFailure(known.Account, known)
 		if emitted || !known.Code.AccountScoped() {
 			return outcome, known
 		}

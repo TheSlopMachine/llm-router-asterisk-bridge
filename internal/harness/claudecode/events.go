@@ -2,7 +2,11 @@
 // runs in print mode with stream-json input and output.
 package claudecode
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
+)
 
 // Event is one stream-json line. Only the fields the bridge reads are
 // decoded; the rest stays in the raw line.
@@ -68,9 +72,20 @@ type Usage struct {
 
 // RateLimitInfo is the subscription limit state.
 type RateLimitInfo struct {
-	Status        string `json:"status"`
-	ResetsAt      int64  `json:"resetsAt"`
-	RateLimitType string `json:"rateLimitType"`
+	Status        string   `json:"status"`
+	ResetsAt      int64    `json:"resetsAt"`
+	RateLimitType string   `json:"rateLimitType"`
+	Utilization   *float64 `json:"utilization"`
+}
+
+// window is the limit window the info describes. An info without a type
+// names the subscription as a whole.
+func (r RateLimitInfo) window() harness.Window {
+	name := r.RateLimitType
+	if name == "" {
+		name = "subscription"
+	}
+	return harness.Window{Name: name, Status: r.Status, Utilization: r.Utilization, ResetsAt: r.ResetsAt}
 }
 
 // TopLevel reports whether the event belongs to the main conversation and

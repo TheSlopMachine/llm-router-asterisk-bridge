@@ -22,6 +22,7 @@ import (
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness/claudecode"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness/codex"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness/opencode"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/limits"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/login"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/relay"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/server"
@@ -129,6 +130,7 @@ func run(logger *slog.Logger) error {
 	accounts := account.Store{Root: filepath.Join(config.dataDir, "accounts")}
 	relayServer := relay.New()
 	relayAddress := net.JoinHostPort("127.0.0.1", strconv.Itoa(config.relayPort))
+	windows := limits.New()
 	conversations, err := conversation.New(conversation.Config{
 		DataDir:           config.dataDir,
 		Accounts:          accounts,
@@ -138,6 +140,7 @@ func run(logger *slog.Logger) error {
 		IdleTimeout:       config.idleTimeout,
 		ToolTimeout:       config.toolTimeout,
 		SessionMaxAge:     config.sessionMaxAge,
+		Limits:            windows,
 		Logger:            logger,
 	}, relayServer)
 	if err != nil {
@@ -150,6 +153,7 @@ func run(logger *slog.Logger) error {
 		Accounts:      accounts,
 		Conversations: conversations,
 		Logins:        logins,
+		Limits:        windows,
 		Logger:        logger,
 	}
 	logins.OnSuccess = api.Forget

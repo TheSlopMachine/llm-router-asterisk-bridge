@@ -307,7 +307,7 @@ func classify(failed *structured) *failure.Error {
 	}
 	switch {
 	case failed.Type == "provider.free-limit" || failed.Status == 429:
-		result := &failure.Error{Code: failure.RateLimit, Message: message}
+		result := &failure.Error{Code: failure.RateLimit, Message: message, Window: "free"}
 		if failed.RetryAfterMs > 0 {
 			result.ResetAt = time.Now().Add(time.Duration(failed.RetryAfterMs) * time.Millisecond).Unix()
 		}

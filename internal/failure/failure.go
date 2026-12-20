@@ -65,6 +65,9 @@ type Error struct {
 	Account string `json:"account,omitempty"`
 	// ResetAt is the Unix time a rate limit ends, when known.
 	ResetAt int64 `json:"reset_at,omitempty"`
+	// Window names the limit window a rate limit hit, as in the limits
+	// endpoint.
+	Window string `json:"window,omitempty"`
 }
 
 func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }

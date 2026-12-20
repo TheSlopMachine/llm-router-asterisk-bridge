@@ -47,6 +47,7 @@ Every route needs `Authorization: Bearer <ASTERISK_TOKEN>`.
 | `GET /models?accounts=a,b` | Models the harness offers these accounts, as llm-router model cards. |
 | `GET /accounts/{slot}` | Sign-in status of an account. |
 | `GET /accounts/{slot}/models` | Models the harness offers the account. |
+| `GET /accounts/{slot}/limits` | Latest limit windows the harness reported for the account (see below). |
 | `POST /accounts/{slot}/login` | Start a sign-in. The `prompt` names the page to open and, for a device sign-in, the code to enter. |
 | `GET /accounts/{slot}/login` | Progress of the sign-in: `waiting`, `succeeded`, `failed` or `none`. |
 | `POST /accounts/{slot}/login/code` | Send the code from the sign-in page: `{"code": "..."}`. |
@@ -55,7 +56,21 @@ Every route needs `Authorization: Bearer <ASTERISK_TOKEN>`.
 | `DELETE /accounts/{slot}` | Delete the account with its sign-in and sessions. |
 | `POST /v1/chat/completions` | Chat completion. The body adds `accounts`, the allowed slots in preference order. |
 
-Errors are `{"error": {"code", "message", "account", "reset_at"}}`. Codes: `invalid_request`, `not_signed_in`, `rate_limit`, `billing`, `overloaded`, `busy`, `not_ready`, `not_found`, `upstream_error`. A failure after the stream started arrives as a `data: {"error": ...}` event.
+Errors are `{"error": {"code", "message", "account", "reset_at", "window"}}`. `window` names the limit window a `rate_limit` hit, as in the limits list. Codes: `invalid_request`, `not_signed_in`, `rate_limit`, `billing`, `overloaded`, `busy`, `not_ready`, `not_found`, `upstream_error`. A failure after the stream started arrives as a `data: {"error": ...}` event.
+
+### Limit windows
+
+`GET /accounts/{slot}/limits` answers `{"account", "windows": [...]}`. The bridge keeps the windows in memory, from the events the harness sends during a reply and from limit failures. The list is empty after a start until the account serves a request. A window whose reset time passed is left out.
+
+| Field | Meaning |
+|---|---|
+| `name` | Codex: `primary` or `secondary`. Claude Code: the rate limit type it reports, such as `five_hour`, or `subscription` when it names none. OpenCode: `free`. |
+| `status` | Claude Code: `allowed`, `allowed_warning` or `rejected`. The others: `rejected` after a limit failure. |
+| `used_percent` | Codex: share of the window used, 0 to 100. |
+| `utilization` | Claude Code: the utilization it reports, as sent. |
+| `window_minutes` | Codex: length of the window. |
+| `resets_at` | Unix time the window resets, when known. |
+| `updated_at` | Unix time of the report. |
 
 A chat answer lists the accounts that failed before the serving one in `account_failures`: in the unary body, in an error body, and in the last stream event before `[DONE]`.
 

@@ -90,12 +90,23 @@ func TestBuiltInToolFailsClosed(t *testing.T) {
 
 func TestRateLimitCarriesTheReset(t *testing.T) {
 	events := translated(t,
-		Event{Type: "rate_limit_event", RateLimitInfo: &RateLimitInfo{Status: "rejected", ResetsAt: 1900000000}},
+		Event{Type: "rate_limit_event", RateLimitInfo: &RateLimitInfo{Status: "rejected", ResetsAt: 1900000000, RateLimitType: "five_hour"}},
 		Event{Type: "assistant", Error: "rate_limit", IsAPIErrorMessage: true, Message: json.RawMessage(`{"content":[{"type":"text","text":"limit reached"}]}`)},
 		Event{Type: "result", IsError: true},
 	)
+	if first := events[0]; first.Kind != harness.Limits || len(first.Windows) != 1 || first.Windows[0].Name != "five_hour" || first.Windows[0].Status != "rejected" {
+		t.Fatalf("events %+v", events)
+	}
 	last := events[len(events)-1]
-	if last.Kind != harness.TurnFailed || last.Failure.Code != failure.RateLimit || last.Failure.ResetAt != 1900000000 || last.Failure.Message != "limit reached" {
+	if last.Kind != harness.TurnFailed || last.Failure.Code != failure.RateLimit || last.Failure.ResetAt != 1900000000 || last.Failure.Window != "five_hour" || last.Failure.Message != "limit reached" {
+		t.Fatalf("events %+v", events)
+	}
+}
+
+func TestAllowedLimitIsReported(t *testing.T) {
+	utilization := 0.8
+	events := translated(t, Event{Type: "rate_limit_event", RateLimitInfo: &RateLimitInfo{Status: "allowed_warning", ResetsAt: 1900000000, Utilization: &utilization}})
+	if len(events) != 1 || events[0].Kind != harness.Limits || events[0].Windows[0].Name != "subscription" || *events[0].Windows[0].Utilization != 0.8 {
 		t.Fatalf("events %+v", events)
 	}
 }

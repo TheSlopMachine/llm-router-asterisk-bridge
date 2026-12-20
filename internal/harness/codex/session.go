@@ -273,10 +273,14 @@ func (s *session) handle(notification Notification, total **tokenBreakdown) []ha
 		var updated struct {
 			RateLimits json.RawMessage `json:"rateLimits"`
 		}
-		if json.Unmarshal(notification.Params, &updated) == nil {
-			s.mutex.Lock()
-			s.rateLimits = updated.RateLimits
-			s.mutex.Unlock()
+		if json.Unmarshal(notification.Params, &updated) != nil {
+			return nil
+		}
+		s.mutex.Lock()
+		s.rateLimits = updated.RateLimits
+		s.mutex.Unlock()
+		if windows := limitWindows(updated.RateLimits); len(windows) > 0 {
+			return []harness.Event{{Kind: harness.Limits, Windows: windows}}
 		}
 	case "turn/completed":
 		var completed struct {
@@ -332,7 +336,7 @@ func (s *session) classify(failed *turnError) *failure.Error {
 	}
 	switch kind {
 	case "usageLimitExceeded", "rateLimitExceeded":
-		return &failure.Error{Code: failure.RateLimit, Message: message, ResetAt: s.resetAt()}
+		return s.rateLimit(message)
 	case "unauthorized":
 		return failure.New(failure.NotSignedIn, "%s", message)
 	case "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded":
@@ -349,7 +353,7 @@ func (s *session) classify(failed *turnError) *failure.Error {
 func (s *session) byStatus(status int, message string) *failure.Error {
 	switch {
 	case status == 429:
-		return &failure.Error{Code: failure.RateLimit, Message: message, ResetAt: s.resetAt()}
+		return s.rateLimit(message)
 	case status == 401 || status == 403:
 		return failure.New(failure.NotSignedIn, "%s", message)
 	case status == 402:
@@ -361,48 +365,74 @@ func (s *session) byStatus(status int, message string) *failure.Error {
 	}
 }
 
-// resetAt is the reset time of the exhausted limit window, from the last
-// rate limit update or else a fresh read. Zero when unknown.
-func (s *session) resetAt() int64 {
+// rateLimit is a rate limit failure with the exhausted window and its reset
+// time, from the last rate limit update or else a fresh read. Both stay
+// empty when unknown.
+func (s *session) rateLimit(message string) *failure.Error {
 	s.mutex.Lock()
 	raw := s.rateLimits
 	s.mutex.Unlock()
-	if reset := exhaustedReset(raw); reset > 0 {
-		return reset
+	reset, window := exhausted(limitWindows(raw))
+	if reset == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		var read struct {
+			RateLimits json.RawMessage `json:"rateLimits"`
+		}
+		if s.client.call(ctx, "account/rateLimits/read", nil, &read) == nil {
+			reset, window = exhausted(limitWindows(read.RateLimits))
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	var read struct {
-		RateLimits json.RawMessage `json:"rateLimits"`
-	}
-	if s.client.call(ctx, "account/rateLimits/read", nil, &read) != nil {
-		return 0
-	}
-	return exhaustedReset(read.RateLimits)
+	return &failure.Error{Code: failure.RateLimit, Message: message, ResetAt: reset, Window: window}
 }
 
 type rateLimitWindow struct {
-	UsedPercent int    `json:"usedPercent"`
-	ResetsAt    *int64 `json:"resetsAt"`
+	UsedPercent        float64 `json:"usedPercent"`
+	WindowDurationMins *int    `json:"windowDurationMins"`
+	ResetsAt           *int64  `json:"resetsAt"`
 }
 
-// exhaustedReset returns the latest reset among the full windows of a rate
-// limit snapshot.
-func exhaustedReset(raw json.RawMessage) int64 {
+// limitWindows reads the primary and secondary windows of a rate limit
+// snapshot.
+func limitWindows(raw json.RawMessage) []harness.Window {
 	var snapshot struct {
 		Primary   *rateLimitWindow `json:"primary"`
 		Secondary *rateLimitWindow `json:"secondary"`
 	}
 	if len(raw) == 0 || json.Unmarshal(raw, &snapshot) != nil {
-		return 0
+		return nil
 	}
-	latest := int64(0)
-	for _, window := range []*rateLimitWindow{snapshot.Primary, snapshot.Secondary} {
-		if window != nil && window.UsedPercent >= 100 && window.ResetsAt != nil && *window.ResetsAt > latest {
-			latest = *window.ResetsAt
+	var windows []harness.Window
+	for _, named := range []struct {
+		name   string
+		window *rateLimitWindow
+	}{{"primary", snapshot.Primary}, {"secondary", snapshot.Secondary}} {
+		if named.window == nil {
+			continue
+		}
+		used := named.window.UsedPercent
+		window := harness.Window{Name: named.name, UsedPercent: &used}
+		if named.window.WindowDurationMins != nil {
+			window.WindowMinutes = *named.window.WindowDurationMins
+		}
+		if named.window.ResetsAt != nil {
+			window.ResetsAt = *named.window.ResetsAt
+		}
+		windows = append(windows, window)
+	}
+	return windows
+}
+
+// exhausted returns the latest reset among the full windows and the name
+// of that window.
+func exhausted(windows []harness.Window) (int64, string) {
+	latest, name := int64(0), ""
+	for _, window := range windows {
+		if *window.UsedPercent >= 100 && window.ResetsAt > latest {
+			latest, name = window.ResetsAt, window.Name
 		}
 	}
-	return latest
+	return latest, name
 }
 
 // classifyCall maps a failed JSON-RPC call to a bridge failure.

@@ -44,7 +44,7 @@ var turnScripts = map[string][]string{
 		`{"method":"item/started","params":{"item":{"type":"commandExecution","id":"item-1"}}}`,
 	},
 	"limit": {
-		`{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1900000000}}}}`,
+		`{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1900000000}}}}`,
 		`{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"failed","error":{"message":"usage limit reached","codexErrorInfo":"usageLimitExceeded"}}}}`,
 	},
 }
@@ -184,8 +184,18 @@ func TestUsageLimitCarriesTheReset(t *testing.T) {
 	session := startTurn(t, "limit")
 	events := collect(t, session, func(event harness.Event) bool { return event.Kind == harness.TurnFailed })
 	failed := events[len(events)-1].Failure
-	if failed.Code != failure.RateLimit || failed.ResetAt != 1900000000 {
+	if failed.Code != failure.RateLimit || failed.ResetAt != 1900000000 || failed.Window != "primary" {
 		t.Fatalf("failure %+v", failed)
+	}
+	reported := false
+	for _, event := range events {
+		if event.Kind == harness.Limits {
+			window := event.Windows[0]
+			reported = window.Name == "primary" && *window.UsedPercent == 100 && window.WindowMinutes == 300
+		}
+	}
+	if !reported {
+		t.Fatalf("events %+v", events)
 	}
 }
 

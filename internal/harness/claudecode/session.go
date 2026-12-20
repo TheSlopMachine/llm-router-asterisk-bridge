@@ -92,9 +92,13 @@ func (t *turn) handle(event Event) []harness.Event {
 		}
 		return []harness.Event{{Kind: harness.Started, Session: event.SessionID}}
 	case "rate_limit_event":
-		if event.RateLimitInfo != nil && event.RateLimitInfo.Status == "rejected" {
+		if event.RateLimitInfo == nil {
+			return nil
+		}
+		if event.RateLimitInfo.Status == "rejected" {
 			t.rateLimit = event.RateLimitInfo
 		}
+		return []harness.Event{{Kind: harness.Limits, Windows: []harness.Window{event.RateLimitInfo.window()}}}
 	case "assistant":
 		if event.UUID != "" {
 			t.lastMessage = event.UUID
@@ -202,9 +206,9 @@ func (t *turn) failure(result Event) *failure.Error {
 	if message == "" {
 		message = "Claude Code ended the turn with an error"
 	}
-	resetAt := int64(0)
+	resetAt, window := int64(0), ""
 	if t.rateLimit != nil {
-		resetAt = t.rateLimit.ResetsAt
+		resetAt, window = t.rateLimit.ResetsAt, t.rateLimit.window().Name
 	}
 	status := 0
 	if result.APIErrorStatus != nil {
@@ -214,7 +218,7 @@ func (t *turn) failure(result Event) *failure.Error {
 	case t.assistantError == "authentication_failed" || status == 401 || status == 403:
 		return failure.New(failure.NotSignedIn, "%s", message)
 	case t.assistantError == "rate_limit" || t.rateLimit != nil || status == 429:
-		return &failure.Error{Code: failure.RateLimit, Message: message, ResetAt: resetAt}
+		return &failure.Error{Code: failure.RateLimit, Message: message, ResetAt: resetAt, Window: window}
 	case t.assistantError == "billing_error" || status == 402:
 		return failure.New(failure.Billing, "%s", message)
 	case t.assistantError == "invalid_request" || status == 400 || status == 413:

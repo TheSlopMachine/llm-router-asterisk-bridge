@@ -86,6 +86,8 @@ func (m *Manager) readSegment(ctx context.Context, selected *conversation, curre
 				return m.finishTools(selected, current, reply.text.String(), reply.calls, reply.relayNames)
 			case harness.Usage:
 				reply.tokens = reply.tokens.Add(event.Tokens)
+			case harness.Limits:
+				m.config.Limits.Record(selected.account, event.Windows)
 			case harness.TurnEnd:
 				selected.lastMessage = event.Position
 				reason := event.StopReason

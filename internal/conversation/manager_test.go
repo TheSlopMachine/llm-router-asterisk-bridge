@@ -16,6 +16,7 @@ import (
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/account"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/failure"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/limits"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/openai"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/relay"
 )
@@ -120,6 +121,7 @@ func newBench(t *testing.T, signIn bool, slots ...string) *testBench {
 		IdleTimeout:       time.Minute,
 		ToolTimeout:       time.Minute,
 		SessionMaxAge:     time.Hour,
+		Limits:            limits.New(),
 	}, relayServer)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +355,8 @@ func TestRateLimitMovesToTheNextAccount(t *testing.T) {
 	answer := bench.complete(request)
 	limited := wait(t, bench.harness.started)
 	wait(t, limited.sent)
-	limited.events <- harness.Fail(&failure.Error{Code: failure.RateLimit, Message: "limit reached", ResetAt: 1900000000})
+	limited.events <- harness.Event{Kind: harness.Limits, Windows: []harness.Window{{Name: "five_hour", Status: "allowed_warning", ResetsAt: 1900000000}}}
+	limited.events <- harness.Fail(&failure.Error{Code: failure.RateLimit, Message: "limit reached", ResetAt: 1900000000, Window: "five_hour"})
 	serving := wait(t, bench.harness.started)
 	wait(t, serving.sent)
 	if serving.launch.Home == limited.launch.Home {
@@ -369,6 +372,10 @@ func TestRateLimitMovesToTheNextAccount(t *testing.T) {
 	}
 	if failed := result.outcome.Failures[0]; failed.Code != failure.RateLimit || failed.Account != "first" || failed.ResetAt != 1900000000 {
 		t.Fatalf("failure %+v", failed)
+	}
+	windows := bench.manager.config.Limits.Get("first")
+	if len(windows) != 1 || windows[0].Name != "five_hour" || windows[0].Status != "rejected" || windows[0].ResetsAt != 1900000000 {
+		t.Fatalf("windows %+v", windows)
 	}
 }
 

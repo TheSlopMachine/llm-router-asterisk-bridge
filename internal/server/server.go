@@ -16,6 +16,7 @@ import (
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/conversation"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/failure"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/harness"
+	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/limits"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/login"
 	"github.com/TheSlopMachine/llm-router-asterisk-bridge/internal/openai"
 )
@@ -37,6 +38,7 @@ type Server struct {
 	Accounts      account.Store
 	Conversations *conversation.Manager
 	Logins        *login.Manager
+	Limits        *limits.Store
 	Logger        *slog.Logger
 
 	models modelCache
@@ -76,6 +78,7 @@ func (c *modelCache) put(slot string, cards []Card) {
 // Forget drops the cached state of an account after its sign-in changed.
 func (s *Server) Forget(slot string) {
 	s.Conversations.CloseAccount(slot)
+	s.Limits.Forget(slot)
 	s.models.mutex.Lock()
 	delete(s.models.entries, slot)
 	s.models.mutex.Unlock()
@@ -90,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 	routes.HandleFunc("GET /accounts/{slot}", s.accountStatus)
 	routes.HandleFunc("DELETE /accounts/{slot}", s.removeAccount)
 	routes.HandleFunc("GET /accounts/{slot}/models", s.accountModels)
+	routes.HandleFunc("GET /accounts/{slot}/limits", s.accountLimits)
 	routes.HandleFunc("POST /accounts/{slot}/login", s.startLogin)
 	routes.HandleFunc("GET /accounts/{slot}/login", s.loginStatus)
 	routes.HandleFunc("POST /accounts/{slot}/login/code", s.submitCode)
@@ -158,6 +162,13 @@ func (s *Server) accountModels(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "models": cards})
+}
+
+// accountLimits lists the latest limit windows the harness reported for one
+// account. The list is empty until the account served a request.
+func (s *Server) accountLimits(writer http.ResponseWriter, request *http.Request) {
+	slot := request.PathValue("slot")
+	writeJSON(writer, http.StatusOK, map[string]any{"account": slot, "windows": s.Limits.Get(slot)})
 }
 
 // listModels lists the union of the models of the accounts named in the
