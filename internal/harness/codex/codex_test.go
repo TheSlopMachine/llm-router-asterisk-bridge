@@ -242,7 +242,8 @@ func TestDeviceLoginCompletesOnItsOwn(t *testing.T) {
 func TestConfigTurnsBuiltInToolsOff(t *testing.T) {
 	settings := strings.Join(append(baseConfig(), relayConfig(harness.Relay{URL: "http://127.0.0.1:8081/mcp/a"}, time.Minute)...), "\n")
 	for _, required := range []string{
-		"features.shell_tool=false", "features.unified_exec=false", `web_search="disabled"`, `approval_policy="never"`,
+		"features.shell_tool=false", "features.unified_exec=false", "features.multi_agent_v2=false",
+		`web_search="disabled"`, `approval_policy="never"`,
 		`mcp_servers.router.url="http://127.0.0.1:8081/mcp/a"`, `mcp_servers.router.bearer_token_env_var="ASTERISK_RELAY_TOKEN"`,
 		"mcp_servers.router.supports_parallel_tool_calls=false", "mcp_servers.router.tool_timeout_sec=60",
 	} {
