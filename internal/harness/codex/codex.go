@@ -24,9 +24,9 @@ const relayTokenVariable = "ASTERISK_RELAY_TOKEN"
 // With them off the model sees only the relay tools, the MCP resource tools
 // of the relay server and request_user_input, which the bridge refuses.
 var disabledFeatures = []string{
-	"shell_tool", "unified_exec", "view_image", "multi_agent", "multi_agent_v2", "goals", "apps",
-	"plugins", "skill_search", "tool_suggest", "sleep_tool", "image_generation", "browser_use",
-	"computer_use", "in_app_browser", "hooks", "memories",
+	"shell_tool", "unified_exec", "apply_patch_freeform", "view_image", "multi_agent", "multi_agent_v2",
+	"goals", "apps", "plugins", "skill_search", "tool_suggest", "sleep_tool", "image_generation",
+	"browser_use", "computer_use", "in_app_browser", "hooks", "memories",
 }
 
 // Harness serves the Codex app server signed in with a ChatGPT plan.
