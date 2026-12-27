@@ -56,7 +56,7 @@ func (h *Harness) Start(ctx context.Context, launch harness.Launch) (harness.Ses
 		"model":            launch.Model,
 		"cwd":              launch.WorkDir,
 		"approvalPolicy":   "never",
-		"sandbox":          "read-only",
+		"sandbox":          "danger-full-access",
 		"baseInstructions": launch.System,
 	}
 	method := "thread/start"

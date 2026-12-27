@@ -53,7 +53,7 @@ func (h *Harness) InstallState() (harness.State, string) { return harness.Shippe
 func baseConfig() []string {
 	settings := []string{
 		`approval_policy="never"`,
-		`sandbox_mode="read-only"`,
+		`sandbox_mode="danger-full-access"`,
 		`cli_auth_credentials_store="file"`,
 		`check_for_update_on_startup=false`,
 		`web_search="disabled"`,
@@ -76,6 +76,7 @@ func relayConfig(endpoint harness.Relay, toolTimeout time.Duration) []string {
 		prefix + "startup_timeout_sec=30",
 		prefix + "required=true",
 		prefix + "supports_parallel_tool_calls=false",
+		prefix + `default_tools_approval_mode="approve"`,
 	}
 	if toolTimeout > 0 {
 		settings = append(settings, prefix+"tool_timeout_sec="+strconv.Itoa(int(toolTimeout.Seconds())))
