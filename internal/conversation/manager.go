@@ -35,6 +35,7 @@ import (
 // bridgeInstructions open the system prompt of every session.
 const bridgeInstructions = `You are answering an application through its API. Your replies go to the application as they are.
 You have no tools of your own. The tools of the ` + relay.ServerName + ` MCP server belong to the application: call them when its instructions or the task need them, then continue with their results.
+Never call built-in tools such as apply_patch or collaboration.* directly; always use the ` + relay.ServerName + ` MCP server's tools (for example mcp__` + relay.ServerName + `__* or ` + relay.ServerName + `_*).
 A <reply_requirements> block in a user message applies to that reply only.`
 
 // Config configures the manager.
@@ -346,21 +347,28 @@ func (m *Manager) pickAccount(slots []string, preferred string) (string, error) 
 			continue
 		}
 		count := 0
-		var oldest *conversation
+		var oldestIdle, oldestWaiting *conversation
 		for _, candidate := range m.live {
 			if candidate.account != slot {
 				continue
 			}
 			count++
-			if candidate.state == idle && (oldest == nil || candidate.lastUsed.Before(oldest.lastUsed)) {
-				oldest = candidate
+			if candidate.state == idle && (oldestIdle == nil || candidate.lastUsed.Before(oldestIdle.lastUsed)) {
+				oldestIdle = candidate
+			}
+			if candidate.state == awaitingTools && (oldestWaiting == nil || candidate.lastUsed.Before(oldestWaiting.lastUsed)) {
+				oldestWaiting = candidate
 			}
 		}
 		if count < m.config.MaxLivePerAccount {
 			return slot, nil
 		}
-		if oldest != nil {
-			m.dropLocked(oldest)
+		if oldestIdle != nil {
+			m.dropLocked(oldestIdle)
+			return slot, nil
+		}
+		if oldestWaiting != nil {
+			m.dropLocked(oldestWaiting)
 			return slot, nil
 		}
 	}

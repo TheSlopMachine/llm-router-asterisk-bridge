@@ -403,6 +403,29 @@ func TestHarnessWithoutSignInCreatesTheAccount(t *testing.T) {
 	}
 }
 
+func TestFullAccountEvictsOldestAwaitingToolsWhenNoneIdle(t *testing.T) {
+	bench := newBench(t, true, "main")
+	tools := []openai.Tool{{Type: "function", Function: &openai.FunctionSpec{Name: "weather", Parameters: json.RawMessage(`{"type":"object"}`)}}}
+	for _, prompt := range []string{"first", "second"} {
+		turn := bench.complete(&openai.ChatRequest{Model: "opus", Accounts: []string{"main"}, Tools: tools, Messages: []openai.Message{user(prompt)}})
+		session := wait(t, bench.harness.started)
+		wait(t, session.sent)
+		session.events <- harness.Event{Kind: harness.Started, Session: "s-" + prompt}
+		session.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_" + prompt, Tool: "weather", Arguments: "{}"}}
+		session.events <- harness.Event{Kind: harness.ToolsIssued}
+		if result := wait(t, turn); result.err != nil {
+			t.Fatalf("%s: %v", prompt, result.err)
+		}
+	}
+	third := bench.complete(&openai.ChatRequest{Model: "opus", Accounts: []string{"main"}, Messages: []openai.Message{user("third")}})
+	session := wait(t, bench.harness.started)
+	wait(t, session.sent)
+	textTurn(session, "s-third", "msg-3", "ok")
+	if result := wait(t, third); result.err != nil {
+		t.Fatalf("third turn failed instead of evicting awaitingTools: %v", result.err)
+	}
+}
+
 func connectRelay(t *testing.T, endpoint harness.Relay) *mcp.ClientSession {
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
 	transport := &mcp.StreamableClientTransport{
