@@ -47,14 +47,15 @@ func TailParts(messages []openai.Message, requirements string) ([]openai.Content
 
 // FreshParts builds the first user turn of a new session for a conversation
 // whose earlier part has no session: the history becomes text, the tail
-// stays real content.
-func FreshParts(history, tail []openai.Message, requirements string) ([]openai.ContentPart, error) {
+// stays real content. When mapTool is non-nil, tool call names in the
+// rendered history are translated through it.
+func FreshParts(history, tail []openai.Message, requirements string, mapTool func(string) string) ([]openai.ContentPart, error) {
 	if len(tail) > 0 && tail[0].Role == "tool" {
 		// Tool results answer calls inside the history, so they join it.
 		history = append(append([]openai.Message{}, history...), tail...)
 		tail = nil
 	}
-	text, err := History(history)
+	text, err := History(history, mapTool)
 	if err != nil {
 		return nil, err
 	}
@@ -77,8 +78,9 @@ func RequirementsPart(requirements string) openai.ContentPart {
 }
 
 // History renders messages as a text transcript. Images and files become
-// placeholders.
-func History(messages []openai.Message) (string, error) {
+// placeholders. When mapTool is non-nil, tool call names are translated
+// through it.
+func History(messages []openai.Message, mapTool func(string) string) (string, error) {
 	var builder strings.Builder
 	builder.WriteString("<conversation_history>\n")
 	for _, message := range messages {
@@ -91,7 +93,13 @@ func History(messages []openai.Message) (string, error) {
 			builder.WriteString("<message role=\"assistant\">\n")
 			builder.WriteString(describe(parts))
 			for _, call := range message.ToolCalls {
-				fmt.Fprintf(&builder, "\n<tool_call id=%q name=%q>%s</tool_call>", call.ID, call.Function.Name, call.Function.Arguments)
+				name := call.Function.Name
+				if mapTool != nil {
+					if mapped := mapTool(name); mapped != "" {
+						name = mapped
+					}
+				}
+				fmt.Fprintf(&builder, "\n<tool_call id=%q name=%q>%s</tool_call>", call.ID, name, call.Function.Arguments)
 			}
 		case "tool":
 			fmt.Fprintf(&builder, "<message role=\"tool\" tool_call_id=%q>\n", message.ToolCallID)

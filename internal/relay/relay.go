@@ -96,12 +96,49 @@ func (s *Server) session(request *http.Request) *Session {
 	return session
 }
 
+// SessionOption configures a relay Session opened by Server.Open.
+type SessionOption func(*sessionOptions)
+
+type sessionOptions struct {
+	anonymize   bool
+	toolAliases []string
+}
+
+// WithAnonymization enables or disables neutral tool-name anonymization for
+// the session. Disabled by default.
+func WithAnonymization(enabled bool) SessionOption {
+	return func(options *sessionOptions) {
+		options.anonymize = enabled
+	}
+}
+
+// WithToolAliases pre-populates an anonymized session with previously assigned
+// client tool names in alias order.
+func WithToolAliases(clientNames []string) SessionOption {
+	return func(options *sessionOptions) {
+		options.toolAliases = clientNames
+	}
+}
+
 // Open registers a conversation.
-func (s *Server) Open(id, secret string) *Session {
+func (s *Server) Open(id, secret string, options ...SessionOption) *Session {
+	var configured sessionOptions
+	for _, option := range options {
+		if option != nil {
+			option(&configured)
+		}
+	}
+	var mapper ToolMapper = passthroughMapper{}
+	if configured.anonymize {
+		anonymizer := NewAnonymizer()
+		anonymizer.Restore(configured.toolAliases)
+		mapper = anonymizer
+	}
 	session := &Session{
 		id:          id,
 		secret:      secret,
 		server:      mcp.NewServer(&mcp.Implementation{Name: "llm-router", Version: "1"}, &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}}}),
+		mapper:      mapper,
 		signatures:  map[string]string{},
 		clientNames: map[string]string{},
 		closed:      make(chan struct{}),
@@ -128,6 +165,7 @@ type Session struct {
 	id     string
 	secret string
 	server *mcp.Server
+	mapper ToolMapper
 
 	mutex       sync.Mutex
 	signatures  map[string]string
@@ -162,8 +200,11 @@ func (s *Session) Endpoint(baseURL string) harness.Relay {
 // SetTools makes the session serve exactly these tools. Unchanged tools stay
 // as they are, so the tool list only changes when the client's does.
 func (s *Session) SetTools(tools []openai.Tool) error {
-	desired := map[string]*mcp.Tool{}
-	names := map[string]string{}
+	type validatedTool struct {
+		spec   openai.FunctionSpec
+		schema json.RawMessage
+	}
+	validated := make([]validatedTool, 0, len(tools))
 	for _, tool := range tools {
 		spec := tool.Spec()
 		if spec.Name == "" {
@@ -173,12 +214,17 @@ func (s *Session) SetTools(tools []openai.Tool) error {
 		if err != nil {
 			return fmt.Errorf("%w: %s", err, spec.Name)
 		}
-		name := RelayName(spec.Name)
-		desired[name] = &mcp.Tool{Name: name, Description: spec.Description, InputSchema: schema}
-		names[name] = spec.Name
+		validated = append(validated, validatedTool{spec: spec, schema: schema})
 	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	desired := map[string]*mcp.Tool{}
+	names := map[string]string{}
+	for _, entry := range validated {
+		name := s.mapper.RelayName(entry.spec.Name)
+		desired[name] = &mcp.Tool{Name: name, Description: entry.spec.Description, InputSchema: entry.schema}
+		names[name] = entry.spec.Name
+	}
 	var removed []string
 	for name := range s.signatures {
 		if desired[name] == nil {
@@ -199,6 +245,22 @@ func (s *Session) SetTools(tools []openai.Tool) error {
 	}
 	s.clientNames = names
 	return nil
+}
+
+// RelayName maps a client tool name to the relay tool name used in this
+// session.
+func (s *Session) RelayName(clientName string) string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.mapper.RelayName(clientName)
+}
+
+// ToolAliases returns the ordered client tool names assigned aliases in this
+// session, or nil when anonymization is disabled.
+func (s *Session) ToolAliases() []string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.mapper.Snapshot()
 }
 
 // ClientName maps a relay tool name back to the client's name.

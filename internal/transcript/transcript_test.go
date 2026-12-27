@@ -63,13 +63,37 @@ func TestFreshMovesToolResultsIntoHistory(t *testing.T) {
 		{Role: "assistant", ToolCalls: []openai.ToolCall{{ID: "toolu_1", Function: openai.FunctionCall{Name: "weather", Arguments: "{}"}}}},
 	}
 	tail := []openai.Message{{Role: "tool", ToolCallID: "toolu_1", Content: openai.TextContent("sunny")}}
-	parts, err := FreshParts(history, tail, "")
+	parts, err := FreshParts(history, tail, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := parts[0].Text
 	if !strings.Contains(text, `<tool_call id="toolu_1" name="weather">{}</tool_call>`) || !strings.Contains(text, "sunny") {
 		t.Fatalf("history lacks the tool exchange: %s", text)
+	}
+}
+
+func TestFreshPartsMapsToolNamesWhenProvided(t *testing.T) {
+	history := []openai.Message{
+		{Role: "user", Content: openai.TextContent("read it")},
+		{Role: "assistant", ToolCalls: []openai.ToolCall{{ID: "call_1", Function: openai.FunctionCall{Name: "read_file", Arguments: `{"path":"a"}`}}}},
+	}
+	tail := []openai.Message{{Role: "tool", ToolCallID: "call_1", Content: openai.TextContent("ok")}}
+	parts, err := FreshParts(history, tail, "", func(name string) string {
+		if name == "read_file" {
+			return "tool_01"
+		}
+		return name
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := parts[0].Text
+	if !strings.Contains(text, `<tool_call id="call_1" name="tool_01">{"path":"a"}</tool_call>`) {
+		t.Fatalf("mapped history missing alias: %s", text)
+	}
+	if strings.Contains(text, "read_file") {
+		t.Fatalf("mapped history leaked original tool name: %s", text)
 	}
 }
 

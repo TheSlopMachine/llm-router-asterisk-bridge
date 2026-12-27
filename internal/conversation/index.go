@@ -19,8 +19,10 @@ type Snapshot struct {
 	Session string `json:"session"`
 	// Session is the harness session or thread id.
 	// Message is the last message or turn of the reply.
-	Message string `json:"message"`
-	Created int64  `json:"created"`
+	Message        string   `json:"message"`
+	AnonymizeTools bool     `json:"anonymize_tools,omitempty"`
+	ToolAliases    []string `json:"tool_aliases,omitempty"`
+	Created        int64    `json:"created"`
 }
 
 // Index maps prefix hashes to snapshots. It persists as JSON lines.

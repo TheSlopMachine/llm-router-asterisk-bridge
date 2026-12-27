@@ -49,6 +49,13 @@ var promptScripts = map[string][]string{
 		`{"type":"session.tool.input.ended","data":{"id":"call_1","text":"{\"city\":\"Oslo\"}"}}`,
 		`{"type":"session.step.streamed","data":{"assistantMessageID":"msg_1"}}`,
 	},
+	"parallel_anon": {
+		`{"type":"session.tool.input.started","data":{"assistantMessageID":"msg_1","id":"call_1","name":"router_tool_01"}}`,
+		`{"type":"session.tool.input.ended","data":{"id":"call_1","text":"{\"path\":\"a.txt\"}"}}`,
+		`{"type":"session.tool.input.started","data":{"assistantMessageID":"msg_1","id":"call_2","name":"router_tool_02"}}`,
+		`{"type":"session.tool.input.ended","data":{"id":"call_2","text":"{\"path\":\"b.txt\"}"}}`,
+		`{"type":"session.step.streamed","data":{"assistantMessageID":"msg_1"}}`,
+	},
 	"builtin": {
 		`{"type":"session.tool.input.started","data":{"id":"call_1","name":"shell"}}`,
 	},
@@ -242,6 +249,27 @@ func TestRelayToolCallStopsAfterTheStepStreamed(t *testing.T) {
 	}
 	if arguments != `{"city":"Oslo"}` {
 		t.Fatalf("arguments %q", arguments)
+	}
+}
+
+func TestParallelAnonymizedRelayToolCalls(t *testing.T) {
+	session := startPrompt(t, "parallel_anon", "big-pickle", "")
+	events := collect(t, session, func(event harness.Event) bool { return event.Kind == harness.ToolsIssued || ended(event) })
+	if events[len(events)-1].Kind != harness.ToolsIssued {
+		t.Fatalf("events %+v", events)
+	}
+	tools := map[string]string{}
+	args := map[string]string{}
+	for _, event := range events {
+		if event.Kind == harness.ToolStart {
+			tools[event.Call.ID] = event.Call.Tool
+		}
+		if event.Kind == harness.ToolArguments {
+			args[event.Call.ID] += event.Call.Arguments
+		}
+	}
+	if tools["call_1"] != "tool_01" || args["call_1"] != `{"path":"a.txt"}` || tools["call_2"] != "tool_02" || args["call_2"] != `{"path":"b.txt"}` {
+		t.Fatalf("tools=%v args=%v", tools, args)
 	}
 }
 

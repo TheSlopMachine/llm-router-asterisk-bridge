@@ -35,6 +35,7 @@ Use it only with your own accounts, for yourself. Do not give other people acces
 | `ASTERISK_IDLE_SECONDS` | `1800` | Idle time before a live session closes. |
 | `ASTERISK_TOOL_WAIT_SECONDS` | `1800` | Time a tool call waits for the client's result. |
 | `ASTERISK_SESSION_DAYS` | `7` | Age at which session records are deleted. |
+| `ASTERISK_ANONYMIZE_TOOLS` | `false` | Replace client tool names with neutral aliases (`tool_01`, `tool_02`, ...) by default. |
 | `ASTERISK_DOWNLOAD_URL` | `https://downloads.claude.ai/claude-code-releases` | Claude Code release server. |
 
 ## API

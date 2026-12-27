@@ -50,6 +50,9 @@ type Config struct {
 	IdleTimeout       time.Duration
 	ToolTimeout       time.Duration
 	SessionMaxAge     time.Duration
+	// AnonymizeTools replaces client tool names with neutral aliases by
+	// default when a request does not specify anonymize_tools.
+	AnonymizeTools bool
 	// Limits receives the limit windows the sessions report.
 	Limits *limits.Store
 	Logger *slog.Logger
@@ -88,13 +91,14 @@ type pendingCall struct {
 }
 
 type conversation struct {
-	id      string
-	account string
-	model   string
-	effort  string
-	scratch string
-	session harness.Session
-	relay   *relay.Session
+	id             string
+	account        string
+	model          string
+	effort         string
+	anonymizeTools bool
+	scratch        string
+	session        harness.Session
+	relay          *relay.Session
 
 	// Guarded by Manager.mutex.
 	state    state
@@ -133,14 +137,15 @@ func New(config Config, relayServer *relay.Server) (*Manager, error) {
 }
 
 type plan struct {
-	request      *openai.ChatRequest
-	system       string
-	messages     []openai.Message
-	hashes       []transcript.Hash
-	last         int
-	tail         []openai.Message
-	tailKind     tailKind
-	requirements string
+	request        *openai.ChatRequest
+	system         string
+	messages       []openai.Message
+	hashes         []transcript.Hash
+	last           int
+	tail           []openai.Message
+	tailKind       tailKind
+	anonymizeTools bool
+	requirements   replyRequirementsSpec
 }
 
 type tailKind int
@@ -154,7 +159,7 @@ const (
 // Complete serves one chat request. An account that fails with a failure
 // of its own before the reply starts gives way to the next allowed account.
 func (m *Manager) Complete(ctx context.Context, request *openai.ChatRequest, emit Emit) (Outcome, error) {
-	current, err := newPlan(request, m.config.Harness)
+	current, err := newPlan(request, m.config.AnonymizeTools)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -195,7 +200,7 @@ func (m *Manager) Complete(ctx context.Context, request *openai.ChatRequest, emi
 	}
 }
 
-func newPlan(request *openai.ChatRequest, current harness.Harness) (*plan, error) {
+func newPlan(request *openai.ChatRequest, defaultAnonymizeTools bool) (*plan, error) {
 	if request.Model == "" {
 		return nil, failure.New(failure.InvalidRequest, "model is required")
 	}
@@ -220,19 +225,24 @@ func newPlan(request *openai.ChatRequest, current harness.Harness) (*plan, error
 	if len(tail) == 0 {
 		return nil, failure.New(failure.InvalidRequest, "the conversation must end with a user or tool message")
 	}
-	requirements, err := replyRequirements(request, current)
+	requirements, err := parseReplyRequirements(request)
 	if err != nil {
 		return nil, err
 	}
+	anonymizeTools := defaultAnonymizeTools
+	if request.AnonymizeTools != nil {
+		anonymizeTools = *request.AnonymizeTools
+	}
 	return &plan{
-		request:      request,
-		system:       system,
-		messages:     messages,
-		hashes:       hashes,
-		last:         last,
-		tail:         tail,
-		tailKind:     classifyTail(tail),
-		requirements: requirements,
+		request:        request,
+		system:         system,
+		messages:       messages,
+		hashes:         hashes,
+		last:           last,
+		tail:           tail,
+		tailKind:       classifyTail(tail),
+		anonymizeTools: anonymizeTools,
+		requirements:   requirements,
 	}, nil
 }
 
@@ -276,7 +286,7 @@ func (m *Manager) acquire(current *plan, excluded map[string]bool) (*conversatio
 	if current.last >= 0 {
 		head := current.hashes[current.last]
 		for _, candidate := range m.live {
-			if candidate.head != head || !allowed[candidate.account] || candidate.state == running {
+			if candidate.head != head || !allowed[candidate.account] || candidate.state == running || candidate.anonymizeTools != current.anonymizeTools {
 				continue
 			}
 			if candidate.state == awaitingTools && current.tailKind == toolTail && covers(candidate.pending, current.tail) {
@@ -293,7 +303,7 @@ func (m *Manager) acquire(current *plan, excluded map[string]bool) (*conversatio
 	var snapshot *Snapshot
 	preferred := ""
 	if current.last >= 0 && current.tailKind == userTail {
-		if found, ok := m.index.Get(current.hashes[current.last]); ok && allowed[found.Account] {
+		if found, ok := m.index.Get(current.hashes[current.last]); ok && allowed[found.Account] && found.AnonymizeTools == current.anonymizeTools {
 			snapshot = &found
 			preferred = found.Account
 		}
@@ -303,11 +313,12 @@ func (m *Manager) acquire(current *plan, excluded map[string]bool) (*conversatio
 		return nil, 0, nil, err
 	}
 	created := &conversation{
-		id:      randomHex(16),
-		account: slot,
-		model:   current.request.Model,
-		effort:  current.request.ReasoningEffort,
-		state:   running,
+		id:             randomHex(16),
+		account:        slot,
+		model:          current.request.Model,
+		effort:         current.request.ReasoningEffort,
+		anonymizeTools: current.anonymizeTools,
+		state:          running,
 	}
 	m.live[created.id] = created
 	if snapshot != nil {
@@ -397,7 +408,8 @@ func (m *Manager) run(ctx context.Context, selected *conversation, chosen mode, 
 		if err := selected.relay.SetTools(current.request.Tools); err != nil {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
-		parts, err := transcript.TailParts(current.tail, current.requirements)
+		requirements := current.requirements.render(m.config.Harness, selected.relay)
+		parts, err := transcript.TailParts(current.tail, requirements)
 		if err != nil {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
@@ -408,7 +420,8 @@ func (m *Manager) run(ctx context.Context, selected *conversation, chosen mode, 
 		if err := selected.relay.SetTools(current.request.Tools); err != nil {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
-		if err := m.deliverResults(selected, current); err != nil {
+		requirements := current.requirements.render(m.config.Harness, selected.relay)
+		if err := m.deliverResults(selected, current, requirements); err != nil {
 			return err
 		}
 	case resumeSnapshot, freshSession:
@@ -419,14 +432,14 @@ func (m *Manager) run(ctx context.Context, selected *conversation, chosen mode, 
 	return m.readSegment(ctx, selected, current, emit)
 }
 
-func (m *Manager) deliverResults(selected *conversation, current *plan) error {
+func (m *Manager) deliverResults(selected *conversation, current *plan, requirements string) error {
 	for index, message := range current.tail {
 		parts, err := message.Parts()
 		if err != nil {
 			return failure.New(failure.InvalidRequest, "%v", err)
 		}
-		if index == len(current.tail)-1 && current.requirements != "" {
-			parts = append(parts, transcript.RequirementsPart(current.requirements))
+		if index == len(current.tail)-1 && requirements != "" {
+			parts = append(parts, transcript.RequirementsPart(requirements))
 		}
 		call := selected.pending[message.ToolCallID]
 		selected.relay.Deliver(message.ToolCallID, call.relayName, call.arguments, relay.Result{Parts: parts})
@@ -449,7 +462,19 @@ func (m *Manager) start(ctx context.Context, selected *conversation, snapshot *S
 			return failure.New(failure.Upstream, "create working directory: %v", err)
 		}
 	}
-	selected.relay = m.relay.Open(selected.id, randomHex(32))
+	var resume, resumeAt string
+	if snapshot != nil {
+		position := harness.Position{Session: snapshot.Session, Message: snapshot.Message}
+		if reference, found := m.config.Harness.ResumeReference(m.config.Accounts.Path(snapshot.Account), home, position); found {
+			resume = reference
+			resumeAt = snapshot.Message
+		}
+	}
+	relayOptions := []relay.SessionOption{relay.WithAnonymization(current.anonymizeTools)}
+	if resume != "" && snapshot != nil && len(snapshot.ToolAliases) > 0 {
+		relayOptions = append(relayOptions, relay.WithToolAliases(snapshot.ToolAliases))
+	}
+	selected.relay = m.relay.Open(selected.id, randomHex(32), relayOptions...)
 	if err := selected.relay.SetTools(current.request.Tools); err != nil {
 		return failure.New(failure.InvalidRequest, "%v", err)
 	}
@@ -462,19 +487,19 @@ func (m *Manager) start(ctx context.Context, selected *conversation, snapshot *S
 		System:      systemPrompt(current.system),
 		Relay:       selected.relay.Endpoint(m.config.RelayURL),
 		ToolTimeout: m.config.ToolTimeout,
+		Resume:      resume,
+		ResumeAt:    resumeAt,
 	}
-	if snapshot != nil {
-		position := harness.Position{Session: snapshot.Session, Message: snapshot.Message}
-		if reference, found := m.config.Harness.ResumeReference(m.config.Accounts.Path(snapshot.Account), home, position); found {
-			launch.Resume = reference
-			launch.ResumeAt = snapshot.Message
-		}
-	}
+	requirements := current.requirements.render(m.config.Harness, selected.relay)
 	var parts []openai.ContentPart
 	if launch.Resume != "" || current.last < 0 {
-		parts, err = transcript.TailParts(current.tail, current.requirements)
+		parts, err = transcript.TailParts(current.tail, requirements)
 	} else {
-		parts, err = transcript.FreshParts(current.messages[:current.last+1], current.tail, current.requirements)
+		var mapTool func(string) string
+		if current.anonymizeTools {
+			mapTool = selected.relay.RelayName
+		}
+		parts, err = transcript.FreshParts(current.messages[:current.last+1], current.tail, requirements, mapTool)
 	}
 	if err != nil {
 		return failure.New(failure.InvalidRequest, "%v", err)
@@ -524,7 +549,13 @@ func (m *Manager) finishTurn(selected *conversation, current *plan, text string)
 		return failure.New(failure.Upstream, "%v", err)
 	}
 	if selected.sessionID != "" && selected.lastMessage != "" {
-		snapshot := Snapshot{Account: selected.account, Session: selected.sessionID, Message: selected.lastMessage}
+		snapshot := Snapshot{
+			Account:        selected.account,
+			Session:        selected.sessionID,
+			Message:        selected.lastMessage,
+			AnonymizeTools: selected.anonymizeTools,
+			ToolAliases:    selected.relay.ToolAliases(),
+		}
 		if err := m.index.Put(head, snapshot); err != nil {
 			m.config.Logger.Warn("session index write failed", "error", err)
 		}
@@ -644,18 +675,24 @@ func (m *Manager) CloseAccount(slot string) {
 	}
 }
 
-// replyRequirements turns tool_choice and response_format into rules for
-// one reply. No harness has a switch that forces either.
-func replyRequirements(request *openai.ChatRequest, current harness.Harness) (string, error) {
-	var lines []string
+type replyRequirementsSpec struct {
+	toolChoiceMode string
+	toolName       string
+	responseFormat string
+}
+
+// parseReplyRequirements validates tool_choice and response_format before a
+// conversation is acquired.
+func parseReplyRequirements(request *openai.ChatRequest) (replyRequirementsSpec, error) {
+	var spec replyRequirementsSpec
 	if len(request.ToolChoice) > 0 && string(request.ToolChoice) != "null" {
 		var choice string
 		if json.Unmarshal(request.ToolChoice, &choice) == nil {
 			switch choice {
 			case "none":
-				lines = append(lines, "Do not call any tool in this reply.")
+				spec.toolChoiceMode = "none"
 			case "required", "any":
-				lines = append(lines, "Call at least one tool in this reply.")
+				spec.toolChoiceMode = "required"
 			}
 		} else {
 			var named struct {
@@ -666,7 +703,7 @@ func replyRequirements(request *openai.ChatRequest, current harness.Harness) (st
 				} `json:"function"`
 			}
 			if err := json.Unmarshal(request.ToolChoice, &named); err != nil {
-				return "", failure.New(failure.InvalidRequest, "tool_choice has an unknown shape")
+				return spec, failure.New(failure.InvalidRequest, "tool_choice has an unknown shape")
 			}
 			name := named.Function.Name
 			if name == "" {
@@ -674,18 +711,19 @@ func replyRequirements(request *openai.ChatRequest, current harness.Harness) (st
 			}
 			switch {
 			case name != "":
-				lines = append(lines, "Call the tool "+current.ToolName(relay.RelayName(name))+" in this reply.")
+				spec.toolChoiceMode = "named"
+				spec.toolName = name
 			case named.Type == "none":
-				lines = append(lines, "Do not call any tool in this reply.")
+				spec.toolChoiceMode = "none"
 			case named.Type == "any" || named.Type == "required":
-				lines = append(lines, "Call at least one tool in this reply.")
+				spec.toolChoiceMode = "required"
 			}
 		}
 	}
 	if format := request.ResponseFormat; format != nil {
 		switch format.Type {
 		case "json_object":
-			lines = append(lines, "Reply with one JSON object and nothing else: no prose, no code fence.")
+			spec.responseFormat = "Reply with one JSON object and nothing else: no prose, no code fence."
 		case "json_schema":
 			var wrapper struct {
 				Schema json.RawMessage `json:"schema"`
@@ -694,10 +732,28 @@ func replyRequirements(request *openai.ChatRequest, current harness.Harness) (st
 			if json.Unmarshal(format.JSONSchema, &wrapper) == nil && len(wrapper.Schema) > 0 {
 				schema = wrapper.Schema
 			}
-			lines = append(lines, "Reply with one JSON value that matches this JSON Schema and nothing else: no prose, no code fence.\n"+string(schema))
+			spec.responseFormat = "Reply with one JSON value that matches this JSON Schema and nothing else: no prose, no code fence.\n" + string(schema)
 		}
 	}
-	return strings.Join(lines, "\n"), nil
+	return spec, nil
+}
+
+// render turns tool_choice and response_format into rules for one reply using
+// the conversation's relay tool mapping.
+func (r replyRequirementsSpec) render(current harness.Harness, session *relay.Session) string {
+	var lines []string
+	switch r.toolChoiceMode {
+	case "none":
+		lines = append(lines, "Do not call any tool in this reply.")
+	case "required":
+		lines = append(lines, "Call at least one tool in this reply.")
+	case "named":
+		lines = append(lines, "Call the tool "+current.ToolName(session.RelayName(r.toolName))+" in this reply.")
+	}
+	if r.responseFormat != "" {
+		lines = append(lines, r.responseFormat)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // asFailure keeps a known failure and wraps any other error as upstream.

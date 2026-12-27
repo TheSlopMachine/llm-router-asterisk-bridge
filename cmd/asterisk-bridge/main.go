@@ -37,15 +37,16 @@ func main() {
 }
 
 type configuration struct {
-	harness       string
-	token         string
-	dataDir       string
-	listen        string
-	relayPort     int
-	maxLive       int
-	idleTimeout   time.Duration
-	toolTimeout   time.Duration
-	sessionMaxAge time.Duration
+	harness        string
+	token          string
+	dataDir        string
+	listen         string
+	relayPort      int
+	maxLive        int
+	idleTimeout    time.Duration
+	toolTimeout    time.Duration
+	sessionMaxAge  time.Duration
+	anonymizeTools bool
 }
 
 func readConfiguration() (configuration, error) {
@@ -74,6 +75,10 @@ func readConfiguration() (configuration, error) {
 		return config, err
 	}
 	sessionDays, err := number("ASTERISK_SESSION_DAYS", 7)
+	if err != nil {
+		return config, err
+	}
+	config.anonymizeTools, err = boolean("ASTERISK_ANONYMIZE_TOOLS", false)
 	if err != nil {
 		return config, err
 	}
@@ -140,6 +145,7 @@ func run(logger *slog.Logger) error {
 		IdleTimeout:       config.idleTimeout,
 		ToolTimeout:       config.toolTimeout,
 		SessionMaxAge:     config.sessionMaxAge,
+		AnonymizeTools:    config.anonymizeTools,
 		Limits:            windows,
 		Logger:            logger,
 	}, relayServer)
@@ -213,6 +219,18 @@ func number(name string, fallback int) (int, error) {
 	parsed, err := strconv.Atoi(value)
 	if err != nil || parsed <= 0 {
 		return 0, fmt.Errorf("%s must be a positive whole number", name)
+	}
+	return parsed, nil
+}
+
+func boolean(name string, fallback bool) (bool, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean (true or false)", name)
 	}
 	return parsed, nil
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -452,4 +453,338 @@ func (h headerTransport) RoundTrip(request *http.Request) (*http.Response, error
 		request.Header.Set(name, value)
 	}
 	return http.DefaultTransport.RoundTrip(request)
+}
+
+func boolPtr(value bool) *bool { return &value }
+
+func toolCallsFromChunks(chunks []openai.Chunk) []openai.ToolCall {
+	var calls []openai.ToolCall
+	for _, chunk := range chunks {
+		for _, choice := range chunk.Choices {
+			for _, delta := range choice.Delta.ToolCalls {
+				for len(calls) <= delta.Index {
+					calls = append(calls, openai.ToolCall{Type: "function"})
+				}
+				if delta.ID != "" {
+					calls[delta.Index].ID = delta.ID
+				}
+				if delta.Function.Name != "" {
+					calls[delta.Index].Function.Name = delta.Function.Name
+				}
+				calls[delta.Index].Function.Arguments += delta.Function.Arguments
+			}
+		}
+	}
+	return calls
+}
+
+func TestAnonymizedToolCallRoutingAndToolChoice(t *testing.T) {
+	bench := newBench(t, true, "main")
+	tools := []openai.Tool{{
+		Type: "function",
+		Function: &openai.FunctionSpec{
+			Name:        "read_file",
+			Description: "Read a file",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		},
+	}}
+	first := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          tools,
+		ToolChoice:     json.RawMessage(`{"type":"function","function":{"name":"read_file"}}`),
+		AnonymizeTools: boolPtr(true),
+		Messages:       []openai.Message{user("read main.go")},
+	})
+	session := wait(t, bench.harness.started)
+	sent := wait(t, session.sent)
+	if len(sent) < 2 || sent[1].Text != "<reply_requirements>\nCall the tool fake_tool_01 in this reply.\n</reply_requirements>" {
+		t.Fatalf("tool_choice requirement leaked or mismatched: %+v", sent)
+	}
+
+	// Verify the MCP relay exposes only the neutral alias tool_01.
+	relayClient := connectRelay(t, session.launch.Relay)
+	if relayClient == nil {
+		t.Fatal("failed to connect to relay")
+	}
+	listed, err := relayClient.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Tools) != 1 || listed.Tools[0].Name != "tool_01" || listed.Tools[0].Description != "Read a file" {
+		t.Fatalf("unexpected relay tools: %+v", listed.Tools)
+	}
+
+	session.events <- harness.Event{Kind: harness.Started, Session: "session-1"}
+	session.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_1", Tool: "tool_01"}}
+	session.events <- harness.Event{Kind: harness.ToolArguments, Call: harness.ToolCall{ID: "call_1", Arguments: `{"path":"main.go"}`}}
+	session.events <- harness.Event{Kind: harness.ToolsIssued}
+
+	answer := wait(t, first)
+	if answer.err != nil {
+		t.Fatal(answer.err)
+	}
+	calls := toolCallsFromChunks(answer.chunks)
+	if len(calls) != 1 || calls[0].ID != "call_1" || calls[0].Function.Name != "read_file" || calls[0].Function.Arguments != `{"path":"main.go"}` {
+		t.Fatalf("client received calls %+v, want original read_file", calls)
+	}
+
+	// The harness calls the relay using the alias tool_01 and waits for the result.
+	toolResult := make(chan string, 1)
+	go func() {
+		result, err := relayClient.CallTool(context.Background(), &mcp.CallToolParams{Name: "tool_01", Arguments: map[string]any{"path": "main.go"}})
+		if err != nil {
+			toolResult <- "error: " + err.Error()
+			return
+		}
+		toolResult <- result.Content[0].(*mcp.TextContent).Text
+	}()
+
+	second := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          tools,
+		AnonymizeTools: boolPtr(true),
+		Messages: []openai.Message{
+			user("read main.go"),
+			{Role: "assistant", ToolCalls: []openai.ToolCall{{ID: "call_1", Type: "function", Function: openai.FunctionCall{Name: "read_file", Arguments: `{"path":"main.go"}`}}}},
+			{Role: "tool", ToolCallID: "call_1", Content: openai.TextContent("package main")},
+		},
+	})
+	if got := wait(t, toolResult); got != "package main" {
+		t.Fatalf("relay tool result = %q, want package main", got)
+	}
+	textTurn(session, "session-1", "uuid-2", "Done.")
+	if answer = wait(t, second); answer.err != nil {
+		t.Fatal(answer.err)
+	}
+	if bench.harness.count() != 1 {
+		t.Fatalf("started %d sessions, want 1", bench.harness.count())
+	}
+}
+
+func TestAnonymizedParallelToolCalls(t *testing.T) {
+	bench := newBench(t, true, "main")
+	tools := []openai.Tool{
+		{Type: "function", Function: &openai.FunctionSpec{Name: "read_file", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}},
+		{Type: "function", Function: &openai.FunctionSpec{Name: "write_file", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}},
+	}
+	first := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          tools,
+		AnonymizeTools: boolPtr(true),
+		Messages:       []openai.Message{user("read two and write one")},
+	})
+	session := wait(t, bench.harness.started)
+	wait(t, session.sent)
+
+	session.events <- harness.Event{Kind: harness.Started, Session: "session-1"}
+	session.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_1", Tool: "tool_01", Arguments: `{"path":"a.go"}`}}
+	session.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_2", Tool: "tool_02", Arguments: `{"path":"b.go"}`}}
+	session.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_3", Tool: "tool_01", Arguments: `{"path":"c.go"}`}}
+	session.events <- harness.Event{Kind: harness.ToolsIssued}
+
+	answer := wait(t, first)
+	if answer.err != nil {
+		t.Fatal(answer.err)
+	}
+	calls := toolCallsFromChunks(answer.chunks)
+	if len(calls) != 3 || calls[0].Function.Name != "read_file" || calls[1].Function.Name != "write_file" || calls[2].Function.Name != "read_file" {
+		t.Fatalf("parallel calls = %+v", calls)
+	}
+
+	relayClient := connectRelay(t, session.launch.Relay)
+	results := make([]chan string, 3)
+	for index := range results {
+		results[index] = make(chan string, 1)
+	}
+	invoke := func(index int, alias, path string) {
+		go func() {
+			result, err := relayClient.CallTool(context.Background(), &mcp.CallToolParams{Name: alias, Arguments: map[string]any{"path": path}})
+			if err != nil {
+				results[index] <- "error: " + err.Error()
+				return
+			}
+			results[index] <- result.Content[0].(*mcp.TextContent).Text
+		}()
+	}
+	invoke(0, "tool_01", "a.go")
+	invoke(1, "tool_02", "b.go")
+	invoke(2, "tool_01", "c.go")
+
+	second := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          tools,
+		AnonymizeTools: boolPtr(true),
+		Messages: []openai.Message{
+			user("read two and write one"),
+			{Role: "assistant", ToolCalls: calls},
+			{Role: "tool", ToolCallID: "call_2", Content: openai.TextContent("wrote b")},
+			{Role: "tool", ToolCallID: "call_3", Content: openai.TextContent("content c")},
+			{Role: "tool", ToolCallID: "call_1", Content: openai.TextContent("content a")},
+		},
+	})
+	if got := wait(t, results[0]); got != "content a" {
+		t.Fatalf("call 0 got %q", got)
+	}
+	if got := wait(t, results[1]); got != "wrote b" {
+		t.Fatalf("call 1 got %q", got)
+	}
+	if got := wait(t, results[2]); got != "content c" {
+		t.Fatalf("call 2 got %q", got)
+	}
+	textTurn(session, "session-1", "uuid-2", "All done.")
+	if answer = wait(t, second); answer.err != nil {
+		t.Fatal(answer.err)
+	}
+}
+
+func TestAnonymizedConversationPersistenceAndSnapshotResume(t *testing.T) {
+	bench := newBench(t, true, "main")
+	readTool := openai.Tool{Type: "function", Function: &openai.FunctionSpec{Name: "read_file", Parameters: json.RawMessage(`{"type":"object"}`)}}
+	writeTool := openai.Tool{Type: "function", Function: &openai.FunctionSpec{Name: "write_file", Parameters: json.RawMessage(`{"type":"object"}`)}}
+	searchTool := openai.Tool{Type: "function", Function: &openai.FunctionSpec{Name: "search_code", Parameters: json.RawMessage(`{"type":"object"}`)}}
+
+	// Turn 1: read_file -> tool_01, write_file -> tool_02.
+	first := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          []openai.Tool{readTool, writeTool},
+		AnonymizeTools: boolPtr(true),
+		Messages:       []openai.Message{user("turn 1")},
+	})
+	session := wait(t, bench.harness.started)
+	wait(t, session.sent)
+	textTurn(session, "session-1", "uuid-1", "reply 1")
+	if answer := wait(t, first); answer.err != nil {
+		t.Fatal(answer.err)
+	}
+
+	// Expire live session and allow snapshot resume.
+	bench.harness.allowResume("session-1")
+	bench.manager.expire(time.Now().Add(time.Hour))
+
+	// Turn 2: tools reordered and search_code added; snapshot must preserve
+	// read_file=tool_01 and write_file=tool_02, assigning search_code=tool_03.
+	second := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          []openai.Tool{writeTool, searchTool, readTool},
+		AnonymizeTools: boolPtr(true),
+		Messages:       []openai.Message{user("turn 1"), assistant("reply 1"), user("turn 2")},
+	})
+	resumed := wait(t, bench.harness.started)
+	if resumed.launch.Resume != "session-1" {
+		t.Fatalf("expected snapshot resume, got launch %+v", resumed.launch)
+	}
+	wait(t, resumed.sent)
+	resumed.events <- harness.Event{Kind: harness.Started, Session: "session-2"}
+	resumed.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_1", Tool: "tool_02", Arguments: "{}"}}
+	resumed.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_2", Tool: "tool_03", Arguments: "{}"}}
+	resumed.events <- harness.Event{Kind: harness.ToolsIssued}
+
+	answer := wait(t, second)
+	if answer.err != nil {
+		t.Fatal(answer.err)
+	}
+	calls := toolCallsFromChunks(answer.chunks)
+	if len(calls) != 2 || calls[0].Function.Name != "write_file" || calls[1].Function.Name != "search_code" {
+		t.Fatalf("resumed calls = %+v, want write_file and search_code", calls)
+	}
+}
+
+func TestAnonymizedFreshHistoryDoesNotLeakOriginalToolNames(t *testing.T) {
+	bench := newBench(t, true, "main")
+	tools := []openai.Tool{{Type: "function", Function: &openai.FunctionSpec{Name: "secret_internal_tool", Parameters: json.RawMessage(`{"type":"object"}`)}}}
+	request := &openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          tools,
+		AnonymizeTools: boolPtr(true),
+		Messages: []openai.Message{
+			user("run it"),
+			{Role: "assistant", ToolCalls: []openai.ToolCall{{ID: "call_1", Type: "function", Function: openai.FunctionCall{Name: "secret_internal_tool", Arguments: "{}"}}}},
+			{Role: "tool", ToolCallID: "call_1", Content: openai.TextContent("ok")},
+			assistant("finished"),
+			user("again"),
+		},
+	}
+	turn := bench.complete(request)
+	session := wait(t, bench.harness.started)
+	sent := wait(t, session.sent)
+	if len(sent) < 1 || !containsText(sent, `name="tool_01"`) || containsText(sent, "secret_internal_tool") {
+		t.Fatalf("fresh history leaked or missed alias: %+v", sent)
+	}
+	textTurn(session, "session-1", "uuid-1", "ok")
+	if answer := wait(t, turn); answer.err != nil {
+		t.Fatal(answer.err)
+	}
+}
+
+func TestAnonymizedErrorHandlingFailsClosedOnUnmappedOrOriginalName(t *testing.T) {
+	bench := newBench(t, true, "main")
+	tools := []openai.Tool{{Type: "function", Function: &openai.FunctionSpec{Name: "read_file", Parameters: json.RawMessage(`{"type":"object"}`)}}}
+	turn := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          tools,
+		AnonymizeTools: boolPtr(true),
+		Messages:       []openai.Message{user("hi")},
+	})
+	session := wait(t, bench.harness.started)
+	wait(t, session.sent)
+	// Calling the original un-anonymized tool name must fail closed.
+	session.events <- harness.Event{Kind: harness.ToolStart, Call: harness.ToolCall{ID: "call_1", Tool: "read_file"}}
+	answer := wait(t, turn)
+	var known *failure.Error
+	if !errors.As(answer.err, &known) || known.Code != failure.Upstream {
+		t.Fatalf("error = %v, want upstream failure", answer.err)
+	}
+}
+
+func TestTogglingAnonymizationDoesNotReuseOppositeModeSession(t *testing.T) {
+	bench := newBench(t, true, "main")
+	tools := []openai.Tool{{Type: "function", Function: &openai.FunctionSpec{Name: "read_file", Parameters: json.RawMessage(`{"type":"object"}`)}}}
+
+	first := bench.complete(&openai.ChatRequest{
+		Model:    "opus",
+		Accounts: []string{"main"},
+		Tools:    tools,
+		Messages: []openai.Message{user("hi")},
+	})
+	session1 := wait(t, bench.harness.started)
+	wait(t, session1.sent)
+	textTurn(session1, "session-1", "uuid-1", "hello")
+	if answer := wait(t, first); answer.err != nil {
+		t.Fatal(answer.err)
+	}
+
+	// Same history, but anonymize_tools switched on: must start a fresh session.
+	second := bench.complete(&openai.ChatRequest{
+		Model:          "opus",
+		Accounts:       []string{"main"},
+		Tools:          tools,
+		AnonymizeTools: boolPtr(true),
+		Messages:       []openai.Message{user("hi"), assistant("hello"), user("next")},
+	})
+	session2 := wait(t, bench.harness.started)
+	wait(t, session2.sent)
+	textTurn(session2, "session-2", "uuid-2", "done")
+	if answer := wait(t, second); answer.err != nil {
+		t.Fatal(answer.err)
+	}
+	if bench.harness.count() != 2 {
+		t.Fatalf("started %d sessions, want 2", bench.harness.count())
+	}
+}
+
+func containsText(parts []openai.ContentPart, needle string) bool {
+	for _, part := range parts {
+		if part.Type == "text" && strings.Contains(part.Text, needle) {
+			return true
+		}
+	}
+	return false
 }

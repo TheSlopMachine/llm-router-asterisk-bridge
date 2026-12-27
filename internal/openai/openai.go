@@ -22,6 +22,7 @@ type ChatRequest struct {
 	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
 	Stream          bool            `json:"stream,omitempty"`
 	Accounts        []string        `json:"accounts"`
+	AnonymizeTools  *bool           `json:"anonymize_tools,omitempty"`
 }
 
 // Message is one chat message. Content stays raw: it is a string, null or a
